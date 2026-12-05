@@ -220,75 +220,19 @@ class PaymentService {
         booking.id,
         PAYMENT_TYPE.BOOKING_ADVANCE,
       );
-      if (existingPayment) {
-        const pStatus = (existingPayment.status || '').toLowerCase();
-        if (pStatus === 'paid' || pStatus === 'success') {
-          throw new BadRequestError('Booking has already been paid', PAYMENT_ERROR_CODES.PAYMENT_ALREADY_COMPLETED);
+      const resolution = await this._resolveExistingOrderBeforeRetry(
+        existingPayment,
+        booking,
+        PAYMENT_PROVIDER.CASHFREE,
+      );
+      if (resolution.reuseExisting) {
+        if (existingPayment.metadata?.paymentSessionId && !existingPayment.paymentSessionId) {
+          existingPayment.paymentSessionId = existingPayment.metadata.paymentSessionId;
         }
-
-        // Auto-reconciliation: Verify whether customer already paid the previous order before generating a new session
-        const existingProvider = this._getProviderForName(existingPayment.provider);
-        if (existingPayment.providerOrderId && existingProvider && typeof existingProvider.getOrderStatus === 'function') {
-          try {
-            const remoteOrder = await existingProvider.getOrderStatus(existingPayment.providerOrderId, {
-              bookingId: booking.id,
-              paymentId: existingPayment.id,
-            });
-            if (remoteOrder && (remoteOrder.orderStatus === 'PAID' || remoteOrder.orderStatus === 'SUCCESS')) {
-              logger.info('Previous payment already completed on Cashfree; reconciling and confirming booking', {
-                bookingId: booking.id,
-                providerOrderId: existingPayment.providerOrderId,
-              });
-              await this.paymentRepository.transaction(async (client) => {
-                const lockedPayment = await this.paymentRepository.lockByProviderOrderId(
-                  existingPayment.providerOrderId,
-                  client,
-                );
-                if (lockedPayment) {
-                  await this._applyPaymentSuccess(client, lockedPayment, {
-                    providerOrderId: existingPayment.providerOrderId,
-                    paymentMethod: 'ONLINE',
-                  });
-                }
-              });
-              throw new BadRequestError('Booking has already been paid', PAYMENT_ERROR_CODES.PAYMENT_ALREADY_COMPLETED);
-            }
-          } catch (checkErr) {
-            if (checkErr instanceof BadRequestError) throw checkErr;
-            // Transient check error: proceed safely with local lifecycle
-          }
-        }
-
-        // Cashfree payment sessions expire in 15-20 minutes.
-        // If the session is older than 12 minutes (720,000 ms), expire the stale payment order and generate a fresh Cashfree session.
-        const paymentCreatedAt = existingPayment.createdAt ? new Date(existingPayment.createdAt).getTime() : 0;
-        const sessionAgeMs = Date.now() - paymentCreatedAt;
-        const isSessionExpired = sessionAgeMs > 12 * 60 * 1000;
-
-        if (!isSessionExpired) {
-          logger.info('Reusing existing active payment order for booking', {
-            bookingId: booking.id,
-            providerOrderId: existingPayment.providerOrderId,
-            sessionAgeMinutes: Math.round(sessionAgeMs / 60000),
-          });
-          if (existingPayment.metadata?.paymentSessionId && !existingPayment.paymentSessionId) {
-            existingPayment.paymentSessionId = existingPayment.metadata.paymentSessionId;
-          }
-          return {
-            payment: existingPayment,
-            isIdempotentReplay: true,
-          };
-        }
-
-        logger.info('Existing payment order session is stale/expired. Expiring record and creating fresh Cashfree order', {
-          bookingId: booking.id,
-          providerOrderId: existingPayment.providerOrderId,
-          sessionAgeMinutes: Math.round(sessionAgeMs / 60000),
-        });
-        await this.paymentRepository.updateStatus(existingPayment.id, PAYMENT_STATUS.CANCELLED, {
-          failedAt: new Date(),
-          failureReason: 'Payment session expired; generating fresh session on retry.',
-        });
+        return {
+          payment: existingPayment,
+          isIdempotentReplay: true,
+        };
       }
 
       // 5. Authoritative server amount from pricingSnapshot (excluding separate pickup security deposit)
@@ -440,7 +384,7 @@ class PaymentService {
             if (lockedStatus === 'paid' || lockedStatus === 'success') {
               return { processed: true, alreadyProcessed: true };
             }
-            const providerAmount = orderStatus.orderAmount;
+            const providerAmount = orderStatus.orderAmount ?? orderStatus.paymentAmount;
             if (providerAmount !== null && providerAmount !== undefined
               && Math.abs(Number(lockedPayment.amount) - Number(providerAmount)) > 0.01) {
               logger.error('Payment amount mismatch during status-poll reconciliation', {
@@ -451,7 +395,8 @@ class PaymentService {
             }
             return this._applyPaymentSuccess(client, lockedPayment, {
               providerOrderId: payment.providerOrderId,
-              paymentMethod: 'ONLINE',
+              providerPaymentId: orderStatus.providerPaymentId || null,
+              paymentMethod: orderStatus.paymentMethod || 'ONLINE',
             });
           });
           if (reconciled) {
@@ -632,7 +577,7 @@ class PaymentService {
         }
 
         // Amount & currency verification
-        const providerAmount = orderStatus.orderAmount;
+        const providerAmount = orderStatus.orderAmount ?? orderStatus.paymentAmount;
         if (
           providerAmount !== null &&
           providerAmount !== undefined &&
@@ -650,11 +595,12 @@ class PaymentService {
           return { success: false, status: PAYMENT_STATUS.FAILED, failureReason: 'AMOUNT_MISMATCH' };
         }
 
-        if (orderStatus.orderCurrency && orderStatus.orderCurrency !== lockedPayment.currency) {
+        const providerCurrency = orderStatus.orderCurrency || orderStatus.paymentCurrency;
+        if (providerCurrency && providerCurrency !== lockedPayment.currency) {
           logger.error('Payment currency mismatch during return reconciliation', {
             providerOrderId: cleanOrderId,
             expected: lockedPayment.currency,
-            received: orderStatus.orderCurrency,
+            received: providerCurrency,
           });
           await this._applyPaymentFailure(client, lockedPayment, {
             failureReason: 'CURRENCY_MISMATCH',
@@ -665,7 +611,8 @@ class PaymentService {
 
         const applyResult = await this._applyPaymentSuccess(client, lockedPayment, {
           providerOrderId: cleanOrderId,
-          paymentMethod: 'ONLINE',
+          providerPaymentId: orderStatus.providerPaymentId || null,
+          paymentMethod: orderStatus.paymentMethod || 'ONLINE',
         });
 
         return {
@@ -2227,6 +2174,105 @@ class PaymentService {
    * @param {string|null} [idempotencyKey=null]
    * @returns {Promise<{ payment: object, checkoutOptions: object, isIdempotentReplay: boolean }>}
    */
+  async _resolveExistingOrderBeforeRetry(existingPayment, booking, targetProvider) {
+    if (!existingPayment) {
+      return { reuseExisting: false };
+    }
+
+    const pStatus = (existingPayment.status || '').toLowerCase();
+    if (pStatus === 'paid' || pStatus === 'success') {
+      throw new BadRequestError('Booking has already been paid', PAYMENT_ERROR_CODES.PAYMENT_ALREADY_COMPLETED);
+    }
+
+    const existingProviderName = String(existingPayment.provider || PAYMENT_PROVIDER.CASHFREE).toUpperCase();
+    const isSameGateway = existingProviderName === String(targetProvider || '').toUpperCase();
+    const existingProvider = this._getProviderForName(existingPayment.provider);
+
+    let remoteOrder = null;
+    let statusCheckFailed = false;
+    if (existingPayment.providerOrderId && existingProvider && typeof existingProvider.getOrderStatus === 'function') {
+      try {
+        remoteOrder = await existingProvider.getOrderStatus(existingPayment.providerOrderId, {
+          bookingId: booking.id,
+          paymentId: existingPayment.id,
+        });
+      } catch (checkErr) {
+        if (checkErr instanceof BadRequestError) throw checkErr;
+        statusCheckFailed = true;
+        logger.warn('Provider order status check failed before retry', {
+          bookingId: booking.id,
+          providerOrderId: existingPayment.providerOrderId,
+          existingProvider: existingProviderName,
+          targetProvider,
+          error: checkErr.message,
+        });
+      }
+    }
+
+    if (remoteOrder && (remoteOrder.orderStatus === 'PAID' || remoteOrder.orderStatus === 'SUCCESS')) {
+      await this.paymentRepository.transaction(async (client) => {
+        const lockedPayment = await this.paymentRepository.lockByProviderOrderId(
+          existingPayment.providerOrderId,
+          client,
+        );
+        if (lockedPayment) {
+          await this._applyPaymentSuccess(client, lockedPayment, {
+            providerOrderId: existingPayment.providerOrderId,
+            providerPaymentId: remoteOrder.providerPaymentId || null,
+            paymentMethod: remoteOrder.paymentMethod || 'ONLINE',
+          });
+        }
+      });
+      throw new BadRequestError('Booking has already been paid', PAYMENT_ERROR_CODES.PAYMENT_ALREADY_COMPLETED);
+    }
+
+    const terminalStatuses = new Set(['FAILED', 'USER_DROPPED', 'CANCELLED', 'EXPIRED']);
+    if (remoteOrder && terminalStatuses.has(remoteOrder.orderStatus)) {
+      await this.paymentRepository.updateStatus(existingPayment.id, PAYMENT_STATUS.FAILED, {
+        failedAt: new Date(),
+        failureReason: `Previous ${existingProviderName} order ended with ${remoteOrder.orderStatus}`,
+      });
+      return { reuseExisting: false };
+    }
+
+    if (remoteOrder && remoteOrder.orderStatus === 'PENDING' && (!isSameGateway || remoteOrder.providerPaymentId)) {
+      throw new ConflictError(
+        `An existing ${existingProviderName} payment is awaiting confirmation. Please check your booking status before retrying.`,
+        'PAYMENT_IN_PROGRESS',
+      );
+    }
+
+    if (statusCheckFailed && !isSameGateway) {
+      throw new ConflictError(
+        `Unable to verify the status of your previous ${existingProviderName} payment. Please check your booking status before switching payment methods.`,
+        'PAYMENT_STATUS_UNKNOWN',
+      );
+    }
+
+    const paymentCreatedAt = existingPayment.createdAt ? new Date(existingPayment.createdAt).getTime() : 0;
+    const isSessionExpired = (Date.now() - paymentCreatedAt) > 12 * 60 * 1000;
+
+    if (isSameGateway && !isSessionExpired) {
+      return { reuseExisting: true };
+    }
+
+    if (statusCheckFailed && isSessionExpired) {
+      throw new ConflictError(
+        'Unable to confirm previous payment status with the gateway. Please check your booking status before retrying.',
+        'PAYMENT_STATUS_UNKNOWN',
+      );
+    }
+
+    await this.paymentRepository.updateStatus(existingPayment.id, PAYMENT_STATUS.CANCELLED, {
+      failedAt: new Date(),
+      failureReason: isSameGateway
+        ? `${existingProviderName} session expired; generating fresh order.`
+        : `Customer switched payment gateway to ${targetProvider}.`,
+    });
+
+    return { reuseExisting: false };
+  }
+
   async initiateRazorpayPayment(customerId, bookingId, idempotencyKey = null) {
     return this.withPaymentLock(bookingId, async () => {
       const requestHash = crypto
@@ -2304,58 +2350,17 @@ class PaymentService {
         booking.id,
         PAYMENT_TYPE.BOOKING_ADVANCE,
       );
-      if (existingPayment) {
-        const pStatus = (existingPayment.status || '').toLowerCase();
-        if (pStatus === 'paid' || pStatus === 'success') {
-          throw new BadRequestError('Booking has already been paid', PAYMENT_ERROR_CODES.PAYMENT_ALREADY_COMPLETED);
-        }
-
-        const existingProvider = this._getProviderForName(existingPayment.provider);
-        if (existingPayment.providerOrderId && existingProvider && typeof existingProvider.getOrderStatus === 'function') {
-          try {
-            const remoteOrder = await existingProvider.getOrderStatus(existingPayment.providerOrderId, {
-              bookingId: booking.id,
-              paymentId: existingPayment.id,
-            });
-            if (remoteOrder && (remoteOrder.orderStatus === 'PAID' || remoteOrder.orderStatus === 'SUCCESS')) {
-              await this.paymentRepository.transaction(async (client) => {
-                const lockedPayment = await this.paymentRepository.lockByProviderOrderId(
-                  existingPayment.providerOrderId,
-                  client,
-                );
-                if (lockedPayment) {
-                  await this._applyPaymentSuccess(client, lockedPayment, {
-                    providerOrderId: existingPayment.providerOrderId,
-                    providerPaymentId: remoteOrder.providerPaymentId || null,
-                    paymentMethod: remoteOrder.paymentMethod || 'ONLINE',
-                  });
-                }
-              });
-              throw new BadRequestError('Booking has already been paid', PAYMENT_ERROR_CODES.PAYMENT_ALREADY_COMPLETED);
-            }
-          } catch (checkErr) {
-            if (checkErr instanceof BadRequestError) throw checkErr;
-          }
-        }
-
-        const paymentCreatedAt = existingPayment.createdAt ? new Date(existingPayment.createdAt).getTime() : 0;
-        const isSessionExpired = (Date.now() - paymentCreatedAt) > 12 * 60 * 1000;
-        const isSameGateway = String(existingPayment.provider || '').toUpperCase() === PAYMENT_PROVIDER.RAZORPAY;
-
-        if (isSameGateway && !isSessionExpired) {
-          return {
-            payment: existingPayment,
-            checkoutOptions: buildCheckoutOptions(existingPayment),
-            isIdempotentReplay: true,
-          };
-        }
-
-        await this.paymentRepository.updateStatus(existingPayment.id, PAYMENT_STATUS.CANCELLED, {
-          failedAt: new Date(),
-          failureReason: isSameGateway
-            ? 'Razorpay session expired; generating fresh order.'
-            : 'Customer switched payment gateway to Razorpay.',
-        });
+      const resolution = await this._resolveExistingOrderBeforeRetry(
+        existingPayment,
+        booking,
+        PAYMENT_PROVIDER.RAZORPAY,
+      );
+      if (resolution.reuseExisting) {
+        return {
+          payment: existingPayment,
+          checkoutOptions: buildCheckoutOptions(existingPayment),
+          isIdempotentReplay: true,
+        };
       }
 
       // Authoritative server amount from booking pricingSnapshot

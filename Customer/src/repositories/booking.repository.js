@@ -42,6 +42,17 @@ class BookingRepository extends BaseRepository {
 
     const overtime = OvertimeService.calculateOvertimeState(row);
 
+    const netRental = Math.max(0, Number(row.base_amount ?? row.subtotal ?? 0) - Number(row.discount_amount || 0));
+    const hasSubtotalOrBase = (row.base_amount !== undefined && row.base_amount !== null)
+      || (row.subtotal !== undefined && row.subtotal !== null);
+    const derivedPayableAmount = row.payable_amount !== undefined && row.payable_amount !== null
+      ? Number(row.payable_amount)
+      : (row.payableAmount !== undefined && row.payableAmount !== null
+        ? Number(row.payableAmount)
+        : (hasSubtotalOrBase
+          ? Math.max(0, Math.round((netRental + Number(row.platform_fee || 0) + Number(row.tax_amount || 0) + Number(row.extra_charges || 0)) * 100) / 100)
+          : Math.max(0, Number(row.total_amount || 0) - Number(row.security_deposit || 0))));
+
     const dto = {
       id: row.id,
       bookingNumber: row.booking_reference || row.booking_number || null,
@@ -109,11 +120,7 @@ class BookingRepository extends BaseRepository {
         gst: Number(row.tax_amount || 0),
         convenienceFee: Number(row.convenience_fee || 0),
         serviceCharge: Number(row.service_charge || 0),
-        payableAmount: row.payable_amount !== undefined && row.payable_amount !== null
-          ? Number(row.payable_amount)
-          : (row.payableAmount !== undefined && row.payableAmount !== null
-            ? Number(row.payableAmount)
-            : Math.max(0, Number(row.total_amount || 0) - Number(row.security_deposit || 0))),
+        payableAmount: derivedPayableAmount,
         couponId: row.coupon_id || null,
         couponCode: row.coupon_code || null,
         securityDeposit: Number(row.security_deposit || 0),
@@ -125,13 +132,7 @@ class BookingRepository extends BaseRepository {
         pricingBreakdown: row.pricing_breakdown || row.pricingBreakdown || null,
       },
 
-      payableAmount: Number(
-        row.payable_amount !== undefined && row.payable_amount !== null
-          ? row.payable_amount
-          : (row.payableAmount !== undefined && row.payableAmount !== null
-            ? row.payableAmount
-            : Math.max(0, Number(row.total_amount || 0) - Number(row.security_deposit || 0)))
-      ),
+      payableAmount: derivedPayableAmount,
       totalAmount: Number(row.total_amount || 0),
 
       // Cancellation
