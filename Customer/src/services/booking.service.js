@@ -302,6 +302,7 @@ class BookingService {
           serviceCharge,
           payableAmount,
           totalAmount,
+          partnerPhone: vehicle.partner_phone || null,
         }, client);
 
         if (couponId) {

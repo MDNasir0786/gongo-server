@@ -15,6 +15,74 @@ const { generateUniqueEntityReference } = require('../utils/reference-generator'
  * All operations are strictly parameterized.
  * Customer access is always scoped by customer_id to prevent IDOR/BOLA.
  */
+const REVEALABLE_CONTACT_STATUSES = new Set([
+  'PAYMENT_COMPLETED',
+  'CONFIRMED',
+  'ACCEPTED',
+  'PICKUP_SCHEDULED',
+  'VEHICLE_PICKED',
+  'IN_PROGRESS',
+  'RETURN_PENDING',
+  'RETURNED',
+  'COMPLETED',
+]);
+
+const NON_REVEALABLE_CONTACT_STATUSES = new Set([
+  'INITIATED',
+  'PENDING',
+  'PAYMENT_PENDING',
+  'CANCELLED',
+  'REFUNDED',
+  'EXPIRED',
+  'FAILED',
+  'REJECTED',
+]);
+
+function formatPartnerPhone(rawPhone) {
+  if (!rawPhone || typeof rawPhone !== 'string') return null;
+  const trimmed = rawPhone.trim();
+  if (!trimmed) return null;
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 10) return `+91 ${digits}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `+91 ${digits.slice(2)}`;
+  return trimmed;
+}
+
+function maskPartnerPhone(rawPhone) {
+  const formatted = formatPartnerPhone(rawPhone);
+  if (!formatted) return null;
+  const digits = formatted.replace(/\D/g, '');
+  if (digits.length >= 10) {
+    const national10 = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits.slice(-10);
+    return `+91 XXXXX X${national10.slice(-3)}`;
+  }
+  if (digits.length >= 4) {
+    return `${'X'.repeat(digits.length - 3)}${digits.slice(-3)}`;
+  }
+  return 'Contact number unavailable';
+}
+
+function isBookingConfirmedForContactReveal(row) {
+  if (!row) return false;
+  const rawStatus = row.status ? String(row.status).toUpperCase() : '';
+  const rawBookingStatus = row.booking_status ? String(row.booking_status).toUpperCase() : '';
+  const rawPaymentStatus = row.payment_status ? String(row.payment_status).toUpperCase() : '';
+
+  if (NON_REVEALABLE_CONTACT_STATUSES.has(rawStatus) || NON_REVEALABLE_CONTACT_STATUSES.has(rawBookingStatus)) {
+    return false;
+  }
+  if (rawPaymentStatus === 'FAILED' || rawPaymentStatus === 'CANCELLED' || rawPaymentStatus === 'EXPIRED') {
+    return false;
+  }
+  if (REVEALABLE_CONTACT_STATUSES.has(rawStatus) || REVEALABLE_CONTACT_STATUSES.has(rawBookingStatus)) {
+    return true;
+  }
+  if (rawPaymentStatus === 'PENDING') {
+    return false;
+  }
+  return rawPaymentStatus === 'PAID' || rawPaymentStatus === 'SUCCESS';
+}
+
 class BookingRepository extends BaseRepository {
   /**
    * Maps a raw SQL booking row (with vehicle join) to a safe customer-facing DTO.
@@ -53,6 +121,11 @@ class BookingRepository extends BaseRepository {
           ? Math.max(0, Math.round((netRental + Number(row.platform_fee || 0) + Number(row.tax_amount || 0) + Number(row.extra_charges || 0)) * 100) / 100)
           : Math.max(0, Number(row.total_amount || 0) - Number(row.security_deposit || 0))));
 
+    const canRevealPartnerPhone = isBookingConfirmedForContactReveal(row);
+    const formattedPartnerPhone = formatPartnerPhone(row.partner_phone);
+    const maskedPartnerPhone = maskPartnerPhone(row.partner_phone);
+    const exposedPartnerPhone = canRevealPartnerPhone ? formattedPartnerPhone : null;
+
     const dto = {
       id: row.id,
       bookingNumber: row.booking_reference || row.booking_number || null,
@@ -88,7 +161,9 @@ class BookingRepository extends BaseRepository {
       pickupLongitude: row.shop_longitude !== undefined && row.shop_longitude !== null ? Number(row.shop_longitude) : null,
       shopLatitude: row.shop_latitude !== undefined && row.shop_latitude !== null ? Number(row.shop_latitude) : null,
       shopLongitude: row.shop_longitude !== undefined && row.shop_longitude !== null ? Number(row.shop_longitude) : null,
-      partnerPhone: row.partner_phone || '+91 98260 12345',
+      partnerPhone: exposedPartnerPhone,
+      partnerPhoneMasked: maskedPartnerPhone,
+      isPartnerPhoneRevealed: Boolean(canRevealPartnerPhone && formattedPartnerPhone),
       pickupOtp: (
         canonicalStatus !== 'CANCELLED' &&
         canonicalStatus !== 'COMPLETED' &&
@@ -186,7 +261,8 @@ class BookingRepository extends BaseRepository {
         partner: {
           name: row.shop_name || 'GONGO Hub Partner',
           location: row.pickup_address || 'Bhopal Hub',
-          phone: row.partner_phone || '+91 98260 12345',
+          phone: exposedPartnerPhone,
+          maskedPhone: maskedPartnerPhone,
           latitude: row.shop_latitude !== undefined && row.shop_latitude !== null ? Number(row.shop_latitude) : null,
           longitude: row.shop_longitude !== undefined && row.shop_longitude !== null ? Number(row.shop_longitude) : null,
         },
@@ -238,6 +314,7 @@ class BookingRepository extends BaseRepository {
           COALESCE(vp.extra_km_charge, 10)::numeric AS extra_km_charge,
           COALESCE(sh.name, sh.shop_name) AS shop_name,
           COALESCE(sh.address_line1, sh.shop_address, v.pickup_location) AS pickup_address,
+          COALESCE(NULLIF(sh.contact_phone, ''), NULLIF(p.contact_phone, ''), NULLIF(pu.phone, '')) AS partner_phone,
           (
             SELECT COALESCE(vi.file_url, vi.image_url, vi.storage_key)
             FROM vehicle_images vi
@@ -253,6 +330,7 @@ class BookingRepository extends BaseRepository {
         FROM vehicles v
         JOIN shops sh ON sh.id = v.shop_id
         JOIN partners p ON p.id = sh.partner_id
+        LEFT JOIN users pu ON pu.id = p.user_id
         LEFT JOIN vehicle_models vm ON vm.id = v.model_id
         LEFT JOIN vehicle_brands vb ON vb.id = vm.brand_id
         LEFT JOIN vehicle_categories vc ON (vc.id = vm.category_id OR vc.code = UPPER(v.category) OR UPPER(vc.name) = UPPER(v.category))
@@ -384,6 +462,7 @@ class BookingRepository extends BaseRepository {
         FROM vehicles v
         JOIN shops sh ON sh.id = v.shop_id
         JOIN partners p ON p.id = sh.partner_id
+        LEFT JOIN users pu ON pu.id = p.user_id
         LEFT JOIN vehicle_pricing vp ON vp.vehicle_id = v.id AND vp.is_active = true
         WHERE v.id = $1
         LIMIT 1
@@ -459,8 +538,19 @@ class BookingRepository extends BaseRepository {
    * @param {object} [client] - Optional transactional client
    * @returns {Promise<object|null>}
    */
-  async findOverlappingBooking(vehicleId, startAt, endAt, client = null) {
+  async findOverlappingBooking(vehicleId, startAt, endAt, client = null, excludeBookingId = null) {
     const statusPlaceholders = BLOCKING_STATUSES.map((_, i) => `$${i + 4}`).join(', ');
+    const params = [
+      vehicleId,
+      startAt,
+      endAt,
+      ...BLOCKING_STATUSES,
+    ];
+    let excludeClause = '';
+    if (excludeBookingId) {
+      params.push(excludeBookingId);
+      excludeClause = `AND id <> $${params.length}`;
+    }
     const text = `
       SELECT id, status, start_at, end_at
       FROM bookings
@@ -468,15 +558,11 @@ class BookingRepository extends BaseRepository {
         AND start_at < $3
         AND (end_at + interval '1 hour') > $2
         AND status IN (${statusPlaceholders})
+        ${excludeClause}
       LIMIT 1
     `;
     const runner = client || this;
-    const res = await runner.query(text, [
-      vehicleId,
-      startAt,
-      endAt,
-      ...BLOCKING_STATUSES,
-    ]);
+    const res = await runner.query(text, params);
     return res.rows[0] || null;
   }
 
@@ -724,6 +810,7 @@ class BookingRepository extends BaseRepository {
         extra_km_charge: data.extraKmCharge,
         coupon_id: data.couponId,
         coupon_code: data.couponCode,
+        partner_phone: data.partnerPhone || null,
       });
     } catch (err) {
       if (err.message && (err.message.includes('booking_number') || err.message.includes('partner_id') || err.message.includes('subtotal') || err.message.includes('does not exist'))) {
@@ -860,7 +947,7 @@ class BookingRepository extends BaseRepository {
           COALESCE(b.pickup_location, sh.address_line1, sh.shop_address, '') AS pickup_address,
           sh.latitude AS shop_latitude,
           sh.longitude AS shop_longitude,
-          sh.contact_phone AS partner_phone,
+          COALESCE(NULLIF(sh.contact_phone, ''), NULLIF(pt.contact_phone, ''), NULLIF(pu.phone, '')) AS partner_phone,
           (
             SELECT COALESCE(vi.file_url, vi.image_url, vi.storage_key)
             FROM vehicle_images vi
@@ -876,6 +963,8 @@ class BookingRepository extends BaseRepository {
         LEFT JOIN booking_return_verifications brv ON brv.booking_id = b.id
         JOIN vehicles v ON v.id = b.vehicle_id
         LEFT JOIN shops sh ON sh.id = v.shop_id
+        LEFT JOIN partners pt ON pt.id = COALESCE(sh.partner_id, b.partner_id)
+        LEFT JOIN users pu ON pu.id = pt.user_id
         LEFT JOIN vehicle_models vm ON vm.id = v.model_id
         LEFT JOIN vehicle_brands vb ON vb.id = vm.brand_id
         LEFT JOIN vehicle_categories vc ON (vc.id = vm.category_id OR vc.code = UPPER(v.category) OR UPPER(vc.name) = UPPER(v.category))
@@ -904,13 +993,15 @@ class BookingRepository extends BaseRepository {
             sh.shop_name,
             NULL AS shop_latitude,
             NULL AS shop_longitude,
-            NULL AS partner_phone,
+            pu.phone AS partner_phone,
             NULL AS vehicle_image_url
           FROM bookings b
           LEFT JOIN users u ON u.id = b.customer_id
           JOIN vehicles v ON v.id = b.vehicle_id
           JOIN vehicle_categories vc ON vc.id = v.category_id
           JOIN shops sh ON sh.id = v.shop_id
+          LEFT JOIN partners pt ON pt.id = sh.partner_id
+          LEFT JOIN users pu ON pu.id = pt.user_id
           WHERE ${idCondition} AND b.customer_id = $2
           LIMIT 1
         `;
@@ -1078,6 +1169,7 @@ class BookingRepository extends BaseRepository {
           COALESCE(vc.code, UPPER(v.category), 'BIKE') AS category_slug,
           COALESCE(sh.name, sh.shop_name, 'GONGO Hub') AS shop_name,
           COALESCE(b.pickup_location, sh.address_line1, sh.shop_address, '') AS pickup_address,
+          COALESCE(NULLIF(sh.contact_phone, ''), NULLIF(pt.contact_phone, ''), NULLIF(pu.phone, '')) AS partner_phone,
           (
             SELECT COALESCE(vi.file_url, vi.image_url, vi.storage_key)
             FROM vehicle_images vi
@@ -1092,6 +1184,8 @@ class BookingRepository extends BaseRepository {
         LEFT JOIN booking_return_verifications brv ON brv.booking_id = b.id
         JOIN vehicles v ON v.id = b.vehicle_id
         LEFT JOIN shops sh ON sh.id = v.shop_id
+        LEFT JOIN partners pt ON pt.id = COALESCE(sh.partner_id, b.partner_id)
+        LEFT JOIN users pu ON pu.id = pt.user_id
         LEFT JOIN vehicle_models vm ON vm.id = v.model_id
         LEFT JOIN vehicle_brands vb ON vb.id = vm.brand_id
         LEFT JOIN vehicle_categories vc ON (vc.id = vm.category_id OR vc.code = UPPER(v.category) OR UPPER(vc.name) = UPPER(v.category))
@@ -1127,11 +1221,14 @@ class BookingRepository extends BaseRepository {
             v.color,
             v.seats,
             vc.slug AS category_slug,
-            sh.shop_name
+            sh.shop_name,
+            pu.phone AS partner_phone
           FROM bookings b
           JOIN vehicles v ON v.id = b.vehicle_id
           JOIN vehicle_categories vc ON vc.id = v.category_id
           JOIN shops sh ON sh.id = v.shop_id
+          LEFT JOIN partners pt ON pt.id = sh.partner_id
+          LEFT JOIN users pu ON pu.id = pt.user_id
           ${whereClause}
           ORDER BY b.created_at DESC
           LIMIT $${paramIdx} OFFSET $${paramIdx + 1}

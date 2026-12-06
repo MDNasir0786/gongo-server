@@ -359,4 +359,196 @@ describe('Payment Fixes Regression Tests (Phases 1, 2, 6, 7)', () => {
       .send({ bookingId, gateway: 'cashfree' });
     expect(switchAfterFailure.status).toBe(201);
   });
+
+  it('Payment Retry Availability: excludes own active PAYMENT_PENDING booking for Cashfree & Razorpay, blocks others and expired bookings', async () => {
+    const startAt = relDate('2026-11-22T10:00:00Z');
+    const endAt = relDate('2026-11-23T10:00:00Z');
+    const futureExpiry = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    const pendingBookingId = '40000000-0000-4000-8000-000000000951';
+
+    await mockPool.query(`
+      INSERT INTO bookings (
+        id, customer_id, vehicle_id, status, rental_type, start_at, end_at,
+        base_amount, discount_amount, security_deposit, total_amount, platform_fee, tax_amount, subtotal, payment_expires_at
+      ) VALUES (
+        '${pendingBookingId}', '${customer.id}', '${vehicleId}', 'PAYMENT_PENDING', 'DAILY',
+        '${startAt}', '${endAt}', 1, 0, 1, 2, 4.24, 0.76, 1, '${futureExpiry}'
+      );
+    `);
+
+    // Without excludeBookingId, the pending booking blocks the slot
+    const withoutExclude = await request(app)
+      .get('/api/v1/customer/bookings/availability')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .query({ vehicleId, startAt, endAt });
+    expect(withoutExclude.status).toBe(200);
+    expect(withoutExclude.body.data.isAvailable).toBe(false);
+
+    // With own excludeBookingId, the slot is available for retrying payment
+    const withExclude = await request(app)
+      .get('/api/v1/customer/bookings/availability')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .query({ vehicleId, startAt, endAt, excludeBookingId: pendingBookingId });
+    expect(withExclude.status).toBe(200);
+    expect(withExclude.body.data.isAvailable).toBe(true);
+
+    // Retry with Cashfree succeeds using the existing booking
+    cashfreeProvider.setMockDelegate({
+      createOrder: async (payload) => ({
+        providerOrderId: payload.orderId,
+        paymentSessionId: 'session_cf_retry_ok',
+        orderStatus: 'ACTIVE',
+      }),
+      getOrderStatus: async () => ({
+        providerOrderId: 'cf_retry',
+        orderStatus: 'FAILED',
+      }),
+    });
+    const cfRetryRes = await request(app)
+      .post('/api/v1/customer/payments/create-order')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ bookingId: pendingBookingId, gateway: 'cashfree' });
+    expect(cfRetryRes.status).toBe(201);
+    expect(cfRetryRes.body.data.amount).toBe(6);
+
+    // Retry with Razorpay (after previous Cashfree order failed) succeeds using the same booking
+    razorpayProvider.setMockDelegate({
+      createOrder: async (payload) => ({
+        providerOrderId: 'order_rzp_retry_ok',
+        receipt: payload.orderId,
+        amountInPaise: payload.amountInPaise,
+        orderCurrency: 'INR',
+        orderStatus: 'ACTIVE',
+        paymentSessionId: null,
+        keyId: process.env.RAZORPAY_KEY_ID,
+      }),
+    });
+    const rzpRetryRes = await request(app)
+      .post('/api/v1/customer/payments/create-order')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ bookingId: pendingBookingId, gateway: 'razorpay' });
+    expect(rzpRetryRes.status).toBe(201);
+    expect(rzpRetryRes.body.data.amountInPaise).toBe(600);
+
+    // Verify no duplicate booking was created
+    const countRes = await mockPool.query('SELECT COUNT(*)::int AS cnt FROM bookings WHERE id = $1', [pendingBookingId]);
+    expect(countRes.rows[0].cnt).toBe(1);
+
+    // Expired reservation cannot bypass availability check
+    const pastExpiry = new Date(Date.now() - 60 * 1000).toISOString();
+    await mockPool.query('UPDATE bookings SET payment_expires_at = $1 WHERE id = $2', [pastExpiry, pendingBookingId]);
+    const expiredCheck = await request(app)
+      .get('/api/v1/customer/bookings/availability')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .query({ vehicleId, startAt, endAt, excludeBookingId: pendingBookingId });
+    expect(expiredCheck.status).toBe(200);
+    expect(expiredCheck.body.data.isAvailable).toBe(false);
+
+    // Overlapping booking by another customer still blocks even when excluding own booking
+    const otherBookingId = '40000000-0000-4000-8000-000000000952';
+    await mockPool.query('UPDATE bookings SET payment_expires_at = $1 WHERE id = $2', [futureExpiry, pendingBookingId]);
+    await mockPool.query(`
+      INSERT INTO bookings (
+        id, customer_id, vehicle_id, status, rental_type, start_at, end_at,
+        base_amount, discount_amount, security_deposit, total_amount, subtotal
+      ) VALUES (
+        '${otherBookingId}', '${partnerUser.id}', '${vehicleId}', 'PAYMENT_COMPLETED', 'DAILY',
+        '${startAt}', '${endAt}', 1, 0, 1, 2, 1
+      );
+    `);
+    const blockedByOther = await request(app)
+      .get('/api/v1/customer/bookings/availability')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .query({ vehicleId, startAt, endAt, excludeBookingId: pendingBookingId });
+    expect(blockedByOther.status).toBe(200);
+    expect(blockedByOther.body.data.isAvailable).toBe(false);
+  });
+
+  it('Partner Phone Mapping & Privacy Gating: masks before confirmation, reveals real partner phone after confirmation, and isolates multiple partners', async () => {
+    const startAt = relDate('2026-11-25T10:00:00Z');
+    const endAt = relDate('2026-11-26T10:00:00Z');
+    const pendingBookingId = '40000000-0000-4000-8000-000000000960';
+    const confirmedBookingId = '40000000-0000-4000-8000-000000000961';
+    const cancelledBookingId = '40000000-0000-4000-8000-000000000962';
+
+    // Set partnerUser phone to 10-digit Miniride-style number for verification
+    await mockPool.query('UPDATE users SET phone = $1 WHERE id = $2', ['7898114898', partnerUser.id]);
+
+    await mockPool.query(`
+      INSERT INTO bookings (
+        id, customer_id, vehicle_id, status, rental_type, start_at, end_at,
+        base_amount, discount_amount, security_deposit, total_amount, subtotal
+      ) VALUES
+      ('${pendingBookingId}', '${customer.id}', '${vehicleId}', 'PAYMENT_PENDING', 'DAILY', '${startAt}', '${endAt}', 100, 0, 0, 100, 100),
+      ('${confirmedBookingId}', '${customer.id}', '${vehicleId}', 'PAYMENT_COMPLETED', 'DAILY', '${relDate('2026-11-27T10:00:00Z')}', '${relDate('2026-11-28T10:00:00Z')}', 100, 0, 0, 100, 100),
+      ('${cancelledBookingId}', '${customer.id}', '${vehicleId}', 'CANCELLED', 'DAILY', '${relDate('2026-11-29T10:00:00Z')}', '${relDate('2026-11-30T10:00:00Z')}', 100, 0, 0, 100, 100);
+    `);
+
+    // 1. Before confirmation (PAYMENT_PENDING): full number is NOT exposed; masked number IS returned
+    const pendingRes = await request(app)
+      .get(`/api/v1/customer/bookings/${pendingBookingId}`)
+      .set('Authorization', 'Bearer token-reg-customer');
+    expect(pendingRes.status).toBe(200);
+    expect(pendingRes.body.data.booking.partnerPhone).toBeNull();
+    expect(pendingRes.body.data.booking.vehicle.partner.phone).toBeNull();
+    expect(pendingRes.body.data.booking.isPartnerPhoneRevealed).toBe(false);
+    expect(pendingRes.body.data.booking.partnerPhoneMasked).toBe('+91 XXXXX X898');
+
+    // 2. Cancelled/Failed booking: full number is NOT exposed
+    const cancelledRes = await request(app)
+      .get(`/api/v1/customer/bookings/${cancelledBookingId}`)
+      .set('Authorization', 'Bearer token-reg-customer');
+    expect(cancelledRes.status).toBe(200);
+    expect(cancelledRes.body.data.booking.partnerPhone).toBeNull();
+    expect(cancelledRes.body.data.booking.isPartnerPhoneRevealed).toBe(false);
+
+    // 3. After confirmation (PAYMENT_COMPLETED): full formatted number IS revealed, never mock 98260 12345
+    const detailRes = await request(app)
+      .get(`/api/v1/customer/bookings/${confirmedBookingId}`)
+      .set('Authorization', 'Bearer token-reg-customer');
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.data.booking.partnerPhone).toBe('+91 7898114898');
+    expect(detailRes.body.data.booking.vehicle.partner.phone).toBe('+91 7898114898');
+    expect(detailRes.body.data.booking.isPartnerPhoneRevealed).toBe(true);
+    expect(detailRes.body.data.booking.partnerPhone).not.toBe('+91 98260 12345');
+
+    // 4. Multiple partners: another partner's confirmed booking resolves to that partner's own phone
+    const otherDto = BookingRepository.mapBookingDto({
+      id: 'b-other-partner',
+      customer_id: customer.id,
+      vehicle_id: vehicleId,
+      vehicle_name: 'Honda Activa',
+      status: 'CONFIRMED',
+      payment_status: 'PAID',
+      start_at: startAt,
+      end_at: endAt,
+      subtotal: 100,
+      total_amount: 100,
+      partner_phone: '9123456780',
+    });
+    expect(otherDto.partnerPhone).toBe('+91 9123456780');
+
+    // 5. Missing partner phone returns null rather than a fake fallback
+    const emptyMapped = BookingRepository.mapBookingDto({
+      id: 'b-no-phone',
+      customer_id: customer.id,
+      vehicle_id: vehicleId,
+      vehicle_name: 'KTM Duke 390',
+      status: 'CONFIRMED',
+      payment_status: 'PAID',
+      start_at: startAt,
+      end_at: endAt,
+      subtotal: 100,
+      total_amount: 100,
+      partner_phone: null,
+    });
+    expect(emptyMapped.partnerPhone).toBeNull();
+    expect(emptyMapped.partnerPhoneMasked).toBeNull();
+    expect(emptyMapped.vehicle.partner.phone).toBeNull();
+
+    // 6. Authorization enforced: unauthenticated request rejected with 401
+    const unauthDetail = await request(app)
+      .get(`/api/v1/customer/bookings/${confirmedBookingId}`);
+    expect(unauthDetail.status).toBe(401);
+  });
 });

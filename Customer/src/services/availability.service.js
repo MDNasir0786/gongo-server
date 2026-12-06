@@ -93,7 +93,7 @@ class AvailabilityService {
    * @param {object} [client] - Optional transactional client
    * @returns {Promise<{isAvailable: boolean, reason?: string}>}
    */
-  async checkAvailability(vehicleId, startAt, endAt, client = null) {
+  async checkAvailability(vehicleId, startAt, endAt, client = null, options = {}) {
     // 1. Check vehicle listing eligibility
     const vehicle = await bookingRepository.findVehicleEligibility(vehicleId, client);
     if (!vehicle) {
@@ -112,12 +112,43 @@ class AvailabilityService {
       };
     }
 
-    // 2. Check for overlapping blocking bookings
+    // 2. If retrying payment for an existing booking, validate ownership & reservation expiry
+    let validatedExcludeBookingId = null;
+    if (options?.excludeBookingId && options?.customerId) {
+      const ownedBooking = await bookingRepository.findByIdAndCustomerId(
+        options.excludeBookingId,
+        options.customerId,
+        client,
+      );
+      if (ownedBooking) {
+        const bStatus = String(ownedBooking.status || '').toUpperCase();
+        if (bStatus === 'CANCELLED' || bStatus === 'REFUNDED' || bStatus === 'EXPIRED') {
+          return {
+            isAvailable: false,
+            reason: 'This reservation has expired or been cancelled. Please create a new booking.',
+          };
+        }
+        const isPendingPayment = bStatus === 'PENDING' || bStatus === 'PAYMENT_PENDING' || bStatus === 'INITIATED';
+        if (isPendingPayment && ownedBooking.paymentExpiresAt) {
+          const expiresAtMs = new Date(ownedBooking.paymentExpiresAt).getTime();
+          if (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()) {
+            return {
+              isAvailable: false,
+              reason: 'Payment window for this reservation has expired. Please create a new booking.',
+            };
+          }
+        }
+        validatedExcludeBookingId = ownedBooking.id;
+      }
+    }
+
+    // 3. Check for overlapping blocking bookings (excluding only the validated own booking)
     const overlap = await bookingRepository.findOverlappingBooking(
       vehicleId,
       startAt,
       endAt,
       client,
+      validatedExcludeBookingId,
     );
 
     if (overlap) {

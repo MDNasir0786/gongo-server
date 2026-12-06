@@ -305,10 +305,19 @@ function validateCheckAvailability(req, res, next) {
     return next(new BadRequestError('startAt must be strictly before endAt', 'VALIDATION_ERROR'));
   }
 
+  let excludeBookingId = null;
+  if (q.excludeBookingId !== undefined && q.excludeBookingId !== '') {
+    if (!isValidUUID(q.excludeBookingId)) {
+      return next(new BadRequestError('excludeBookingId query parameter must be a valid UUID', 'VALIDATION_ERROR'));
+    }
+    excludeBookingId = q.excludeBookingId;
+  }
+
   req.availabilityQuery = {
     vehicleId: q.vehicleId,
     startAt: q.startAt,
     endAt: q.endAt,
+    excludeBookingId,
   };
 
   return next();

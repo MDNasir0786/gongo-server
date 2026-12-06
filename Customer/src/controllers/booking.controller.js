@@ -58,6 +58,11 @@ class BookingController {
         req.availabilityQuery.vehicleId,
         req.availabilityQuery.startAt,
         req.availabilityQuery.endAt,
+        null,
+        {
+          excludeBookingId: req.availabilityQuery.excludeBookingId || null,
+          customerId: req.user?.id || null,
+        },
       );
       return sendSuccess(res, result, 'Availability checked successfully', HTTP_STATUS.OK);
     } catch (err) {
