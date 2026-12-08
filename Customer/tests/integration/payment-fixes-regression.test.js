@@ -128,6 +128,32 @@ describe('Payment Fixes Regression Tests (Phases 1, 2, 6, 7)', () => {
       ALTER TABLE bookings ADD COLUMN IF NOT EXISTS extra_charges NUMERIC(12,2) DEFAULT 0;
       ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_initiated_at TIMESTAMPTZ;
       ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_expires_at TIMESTAMPTZ;
+      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+
+      CREATE TABLE refunds (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        refund_reference VARCHAR(100),
+        booking_id UUID NOT NULL,
+        customer_id UUID NOT NULL,
+        payment_id UUID,
+        cancellation_id UUID,
+        refund_number VARCHAR(100),
+        requested_amount NUMERIC(12,2) DEFAULT 0,
+        approved_amount NUMERIC(12,2) DEFAULT 0,
+        refunded_amount NUMERIC(12,2) DEFAULT 0,
+        currency VARCHAR(10) DEFAULT 'INR',
+        reason TEXT,
+        status VARCHAR(50) DEFAULT 'pending',
+        requested_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        upi_id VARCHAR(255),
+        original_paid_amount NUMERIC(10,2) DEFAULT 0,
+        refund_percentage NUMERIC(5,2) DEFAULT 0,
+        policy_name VARCHAR(100),
+        metadata JSONB,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
     `);
 
     await mockPool.query(`
@@ -550,5 +576,184 @@ describe('Payment Fixes Regression Tests (Phases 1, 2, 6, 7)', () => {
     const unauthDetail = await request(app)
       .get(`/api/v1/customer/bookings/${confirmedBookingId}`);
     expect(unauthDetail.status).toBe(401);
+  });
+
+  it('Razorpay Supabase-Schema Verification: resolves provider from payment_attempts when payments.provider is null, rejects non-Razorpay orders, and stays idempotent', async () => {
+    const crypto = require('crypto');
+    const PaymentRepository = require('../../src/repositories/payment.repository');
+
+    const { id: bookingId } = seedBookingRow({ subtotal: 2, platformFee: 0, taxAmount: 0, securityDeposit: 0 });
+    await mockPool.query('UPDATE bookings SET subtotal = 2 WHERE id = $1', [bookingId]);
+
+    razorpayProvider.setMockDelegate({
+      createOrder: async (payload) => ({
+        providerOrderId: 'order_rzp_supabase_1',
+        receipt: payload.orderId,
+        amountInPaise: payload.amountInPaise,
+        orderCurrency: 'INR',
+        orderStatus: 'ACTIVE',
+        paymentSessionId: null,
+        keyId: process.env.RAZORPAY_KEY_ID,
+      }),
+      getOrderStatus: async () => ({
+        providerOrderId: 'order_rzp_supabase_1',
+        orderStatus: 'ACTIVE',
+      }),
+    });
+
+    const orderRes = await request(app)
+      .post('/api/v1/customer/payments/create-order')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ bookingId, gateway: 'razorpay' });
+    expect(orderRes.status).toBe(201);
+    expect(orderRes.body.data.orderId).toBe('order_rzp_supabase_1');
+
+    // Simulate Supabase payments table where payments.provider is NULL and gateway lives in payment_attempts
+    const payRowRes = await mockPool.query('SELECT id FROM payments WHERE provider_order_id = $1', ['order_rzp_supabase_1']);
+    const paymentId = payRowRes.rows[0].id;
+    await mockPool.query('ALTER TABLE payments ALTER COLUMN provider DROP NOT NULL').catch(() => {});
+    await mockPool.query('UPDATE payments SET provider = NULL WHERE id = $1', [paymentId]);
+    await mockPool.query(
+      `INSERT INTO payment_attempts (payment_id, attempt_number, gateway, gateway_order_id, amount, currency, status)
+       VALUES ($1, 1, 'razorpay', 'order_rzp_supabase_1', 2, 'INR', 'initiated')`,
+      [paymentId],
+    );
+
+    // Direct repository lock check: provider must resolve to 'RAZORPAY'
+    const locked = await new PaymentRepository().lockByProviderOrderId('order_rzp_supabase_1', mockPool);
+    expect(locked).toBeTruthy();
+    expect(locked.provider).toBe('RAZORPAY');
+
+    // Verify Razorpay payment signature succeeds
+    const rzpPayId = 'pay_rzp_supabase_99';
+    const sig = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(`order_rzp_supabase_1|${rzpPayId}`)
+      .digest('hex');
+
+    const verifyRes = await request(app)
+      .post('/api/v1/customer/payments/razorpay/verify')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({
+        bookingId,
+        razorpay_order_id: 'order_rzp_supabase_1',
+        razorpay_payment_id: rzpPayId,
+        razorpay_signature: sig,
+      });
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.data.verified).toBe(true);
+
+    // Repeated verification is idempotent
+    const repeatVerify = await request(app)
+      .post('/api/v1/customer/payments/razorpay/verify')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({
+        bookingId,
+        razorpay_order_id: 'order_rzp_supabase_1',
+        razorpay_payment_id: rzpPayId,
+        razorpay_signature: sig,
+      });
+    expect(repeatVerify.status).toBe(200);
+    expect(repeatVerify.body.data.alreadyProcessed).toBe(true);
+
+    // Booking Details reflects confirmed/paid status
+    const detailRes = await request(app)
+      .get(`/api/v1/customer/bookings/${bookingId}`)
+      .set('Authorization', 'Bearer token-reg-customer');
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.data.booking.paymentStatus).toBe('PAID');
+
+    // Non-Razorpay (Cashfree) order must still be rejected by Razorpay verify
+    const { id: cfBookingId } = seedBookingRow({ subtotal: 2, platformFee: 0, taxAmount: 0, securityDeposit: 0 });
+    await mockPool.query('UPDATE bookings SET subtotal = 2 WHERE id = $1', [cfBookingId]);
+    cashfreeProvider.setMockDelegate({
+      createOrder: async (payload) => ({
+        providerOrderId: payload.orderId,
+        paymentSessionId: 'session_cf_wrong_gw',
+        orderStatus: 'ACTIVE',
+      }),
+    });
+    const cfOrderRes = await request(app)
+      .post('/api/v1/customer/payments/create-order')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ bookingId: cfBookingId, gateway: 'cashfree' });
+    expect(cfOrderRes.status).toBe(201);
+    const cfOrderId = cfOrderRes.body.data.orderId;
+    const cfSig = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(`${cfOrderId}|pay_fake_cf`)
+      .digest('hex');
+    const wrongGatewayVerify = await request(app)
+      .post('/api/v1/customer/payments/razorpay/verify')
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({
+        bookingId: cfBookingId,
+        razorpay_order_id: cfOrderId,
+        razorpay_payment_id: 'pay_fake_cf',
+        razorpay_signature: cfSig,
+      });
+    expect(wrongGatewayVerify.status).toBe(400);
+    expect(wrongGatewayVerify.body.message).toMatch(/not associated with Razorpay/i);
+  });
+
+  it('Booking Cancellation: allows cancelling eligible payment_completed/CONFIRMED booking with refund, blocks duplicate/active/decline-paid', async () => {
+    const startAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
+    const endAt = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
+    const paidBookingId = '40000000-0000-4000-8000-000000000971';
+    const activeBookingId = '40000000-0000-4000-8000-000000000972';
+
+    await mockPool.query(`
+      INSERT INTO bookings (
+        id, customer_id, vehicle_id, status, booking_status, payment_status, rental_type, start_at, end_at,
+        base_amount, discount_amount, security_deposit, total_amount, subtotal
+      ) VALUES
+      ('${paidBookingId}', '${customer.id}', '${vehicleId}', 'PAYMENT_COMPLETED', 'CONFIRMED', 'PAID', 'DAILY', '${startAt}', '${endAt}', 500, 0, 0, 500, 500),
+      ('${activeBookingId}', '${customer.id}', '${vehicleId}', 'PAYMENT_COMPLETED', 'ACTIVE', 'PAID', 'DAILY', '${startAt}', '${endAt}', 500, 0, 0, 500, 500);
+    `);
+
+    await mockPool.query(`
+      INSERT INTO payments (
+        id, booking_id, customer_id, provider, provider_order_id, amount, currency, status, payment_type
+      ) VALUES (
+        '60000000-0000-4000-8000-000000000971', '${paidBookingId}', '${customer.id}', 'RAZORPAY', 'order_cancel_paid_1', 500, 'INR', 'SUCCESS', 'BOOKING_ADVANCE'
+      );
+    `);
+
+    // 1. Cancellation preview succeeds for payment_completed / CONFIRMED booking
+    const previewRes = await request(app)
+      .get(`/api/v1/customer/bookings/${paidBookingId}/cancellation-preview`)
+      .set('Authorization', 'Bearer token-reg-customer');
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.body.data.originalPaidAmount).toBe(500);
+    expect(previewRes.body.data.refundAmount).toBeGreaterThan(0);
+
+    // 2. decline-payment on a paid booking is still blocked (409)
+    const declineRes = await request(app)
+      .post(`/api/v1/customer/bookings/${paidBookingId}/decline-payment`)
+      .set('Authorization', 'Bearer token-reg-customer');
+    expect(declineRes.status).toBe(409);
+
+    // 3. Cancel & Refund succeeds with valid UPI ID
+    const cancelRes = await request(app)
+      .post(`/api/v1/customer/bookings/${paidBookingId}/cancel`)
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ reason: 'Change of plans', upiId: 'customer@oksbi' });
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.data.booking.status).toBe('cancelled');
+    expect(cancelRes.body.data.refund.amount).toBeGreaterThan(0);
+
+    // 4. Repeated cancellation is rejected (no duplicate refund)
+    const repeatCancel = await request(app)
+      .post(`/api/v1/customer/bookings/${paidBookingId}/cancel`)
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ reason: 'Duplicate click', upiId: 'customer@oksbi' });
+    expect(repeatCancel.status).toBe(400);
+
+    // 5. Active/in-progress booking cannot be cancelled
+    const activeCancel = await request(app)
+      .post(`/api/v1/customer/bookings/${activeBookingId}/cancel`)
+      .set('Authorization', 'Bearer token-reg-customer')
+      .send({ reason: 'Too late', upiId: 'customer@oksbi' });
+    expect(activeCancel.status).toBe(400);
   });
 });

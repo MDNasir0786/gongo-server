@@ -353,6 +353,53 @@ class CancellationService {
    * @param {string} bookingId
    * @returns {Promise<object>}
    */
+  async _assertBookingCancellable(booking, client = null) {
+    const statusUpper = String(booking.status || '').toUpperCase();
+    const bookingStatusUpper = String(booking.booking_status || booking.bookingStatus || '').toUpperCase();
+    const NON_CANCELLABLE_PROGRESS_STATUSES = new Set([
+      'ACTIVE',
+      'VEHICLE_PICKED',
+      'IN_PROGRESS',
+      'RETURN_PENDING',
+      'RETURNED',
+      'COMPLETED',
+      'CANCELLED',
+      'REFUNDED',
+    ]);
+
+    if (NON_CANCELLABLE_PROGRESS_STATUSES.has(bookingStatusUpper)) {
+      throw new BadRequestError(
+        `Booking cannot be cancelled in status ${booking.booking_status || booking.bookingStatus}`,
+        'BOOKING_NOT_CANCELLABLE',
+      );
+    }
+
+    const isCancellable = CANCELLABLE_STATUSES.some((s) => s.toUpperCase() === statusUpper);
+    if (!isCancellable) {
+      throw new BadRequestError(
+        `Booking cannot be cancelled in status ${booking.status}`,
+        'BOOKING_NOT_CANCELLABLE',
+      );
+    }
+
+    const runner = client || this.bookingRepository;
+    try {
+      const pickupRes = await runner.query(
+        'SELECT is_verified FROM booking_pickup_verifications WHERE booking_id = $1 LIMIT 1',
+        [booking.id],
+      );
+      if (pickupRes.rows?.[0]?.is_verified) {
+        throw new BadRequestError(
+          'Booking cannot be cancelled after vehicle pickup has been verified',
+          'BOOKING_NOT_CANCELLABLE',
+        );
+      }
+    } catch (err) {
+      if (err instanceof BadRequestError) throw err;
+      // Non-fatal if booking_pickup_verifications table is absent in legacy test fixtures
+    }
+  }
+
   async getCancellationPreview(customerIdOrPayload, maybeBookingId = null) {
     let customerId;
     let bookingId;
@@ -369,14 +416,7 @@ class CancellationService {
       throw new NotFoundError('Booking not found', 'BOOKING_NOT_FOUND');
     }
 
-    const statusUpper = (booking.status || '').toUpperCase();
-    const isCancellable = CANCELLABLE_STATUSES.some((s) => s.toUpperCase() === statusUpper);
-    if (!isCancellable) {
-      throw new BadRequestError(
-        `Booking cannot be cancelled in status ${booking.status}`,
-        'BOOKING_NOT_CANCELLABLE',
-      );
-    }
+    await this._assertBookingCancellable(booking);
 
     const category = CancellationService.resolveVehicleCategory(booking.vehicle || booking);
     const { amount: originalPaidAmount } = await this.determinePaidAmount(booking);
@@ -504,68 +544,66 @@ class CancellationService {
         throw new BadRequestError('Booking is already cancelled', 'BOOKING_ALREADY_CANCELLED');
       }
 
-      // 3. Ensure booking is in cancellable lifecycle state
-      const isCancellable = CANCELLABLE_STATUSES.some((s) => s.toUpperCase() === statusUpper);
-      if (!isCancellable) {
-        throw new BadRequestError(
-          `Booking cannot be cancelled in status ${booking.status}`,
-          'BOOKING_NOT_CANCELLABLE',
-        );
-      }
+      // 3. Ensure booking is in cancellable lifecycle state (before pickup)
+      await this._assertBookingCancellable(booking, client);
 
-      // Concurrency protection: Verify no verified successful payment exists
-      try {
-        const successCheck = await client.query(
-          `SELECT id FROM payments
-           WHERE booking_id = $1
-             AND status IN ('paid', 'success', 'PAID', 'SUCCESS')
-           LIMIT 1`,
-          [bookingId],
-        );
-        if (successCheck.rows.length > 0) {
-          throw new ConflictError(
-            'Payment has already succeeded for this booking. Cancellation is not permitted.',
-            'PAYMENT_ALREADY_SUCCEEDED',
-          );
-        }
-      } catch (err) {
-        if (err instanceof ConflictError) throw err;
-        // Non-fatal if payments table absent in in-memory test environments
-      }
-
-      // Check authoritative order status from Cashfree provider if provider_order_id exists on booking or payment
-      let providerOrderId = booking.provider_order_id;
-      if (!providerOrderId) {
+      // Concurrency protection for declinePayment ONLY:
+      // Do not cancel an unpaid-decline request if payment actually succeeded on gateway/DB.
+      const isDeclinePayment = String(reason || (maybePayload && maybePayload.reason) || '').toUpperCase() === 'PAYMENT_DECLINED';
+      if (isDeclinePayment) {
         try {
-          const pOrderRes = await client.query(
-            `SELECT provider_order_id FROM payments
-             WHERE booking_id = $1 AND provider_order_id IS NOT NULL
-             ORDER BY COALESCE(created_at, CURRENT_TIMESTAMP) DESC, id DESC LIMIT 1`,
+          const successCheck = await client.query(
+            `SELECT id FROM payments
+             WHERE booking_id = $1
+               AND status IN ('paid', 'success', 'PAID', 'SUCCESS')
+             LIMIT 1`,
             [bookingId],
           );
-          if (pOrderRes.rows[0]?.provider_order_id) {
-            providerOrderId = pOrderRes.rows[0].provider_order_id;
-          }
-        } catch (err) {
-          logger.warn('Failed to fetch provider_order_id from payments', { error: err.message });
-        }
-      }
-
-      const effectiveProvider = this.provider || require('./payment/providers/cashfree.provider');
-      if (providerOrderId && effectiveProvider && typeof effectiveProvider.getOrderStatus === 'function') {
-        try {
-          const providerStatus = await effectiveProvider.getOrderStatus(providerOrderId, {
-            bookingId: booking.id,
-          });
-          if (providerStatus && (providerStatus.orderStatus === 'PAID' || providerStatus.orderStatus === 'SUCCESS')) {
+          if (successCheck.rows.length > 0) {
             throw new ConflictError(
-              'Payment has already succeeded with payment provider. Booking cannot be cancelled.',
+              'Payment has already succeeded for this booking. Cancellation is not permitted.',
               'PAYMENT_ALREADY_SUCCEEDED',
             );
           }
-        } catch (providerErr) {
-          if (providerErr instanceof ConflictError) throw providerErr;
-          // Transient network error during external status check: do not block offline tests
+        } catch (err) {
+          if (err instanceof ConflictError) throw err;
+          // Non-fatal if payments table absent in in-memory test environments
+        }
+
+        // Check authoritative order status from Cashfree provider if provider_order_id exists on booking or payment
+        let providerOrderId = booking.provider_order_id;
+        if (!providerOrderId) {
+          try {
+            const pOrderRes = await client.query(
+              `SELECT provider_order_id FROM payments
+               WHERE booking_id = $1 AND provider_order_id IS NOT NULL
+               ORDER BY COALESCE(created_at, CURRENT_TIMESTAMP) DESC, id DESC LIMIT 1`,
+              [bookingId],
+            );
+            if (pOrderRes.rows[0]?.provider_order_id) {
+              providerOrderId = pOrderRes.rows[0].provider_order_id;
+            }
+          } catch (err) {
+            logger.warn('Failed to fetch provider_order_id from payments', { error: err.message });
+          }
+        }
+
+        const effectiveProvider = this.provider || require('./payment/providers/cashfree.provider');
+        if (providerOrderId && effectiveProvider && typeof effectiveProvider.getOrderStatus === 'function') {
+          try {
+            const providerStatus = await effectiveProvider.getOrderStatus(providerOrderId, {
+              bookingId: booking.id,
+            });
+            if (providerStatus && (providerStatus.orderStatus === 'PAID' || providerStatus.orderStatus === 'SUCCESS')) {
+              throw new ConflictError(
+                'Payment has already succeeded with payment provider. Booking cannot be cancelled.',
+                'PAYMENT_ALREADY_SUCCEEDED',
+              );
+            }
+          } catch (providerErr) {
+            if (providerErr instanceof ConflictError) throw providerErr;
+            // Transient network error during external status check: do not block offline tests
+          }
         }
       }
 

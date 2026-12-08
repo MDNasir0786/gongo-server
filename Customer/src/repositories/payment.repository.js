@@ -304,6 +304,31 @@ class PaymentRepository extends BaseRepository {
    * @param {object} client
    * @returns {Promise<object|null>}
    */
+  async _enrichLockedPaymentWithAttempt(paymentRow, providerOrderId, client) {
+    if (!paymentRow) return null;
+    let attempt = null;
+    try {
+      const attemptRes = await client.query(
+        `SELECT gateway, gateway_order_id, gateway_payment_id
+         FROM payment_attempts
+         WHERE payment_id = $1
+         ORDER BY (CASE WHEN gateway_order_id = $2 THEN 0 ELSE 1 END), created_at DESC
+         LIMIT 1`,
+        [paymentRow.id, providerOrderId],
+      );
+      attempt = attemptRes.rows?.[0] || null;
+    } catch {
+      // Non-fatal if payment_attempts table is absent in legacy test fixtures
+    }
+
+    const rawProvider = attempt?.gateway || paymentRow.provider || paymentRow.metadata?.gateway || null;
+    return {
+      ...paymentRow,
+      gateway: attempt?.gateway || paymentRow.gateway || null,
+      provider: rawProvider ? String(rawProvider).toUpperCase() : null,
+    };
+  }
+
   async lockByProviderOrderId(providerOrderId, client) {
     try {
       const res = await client.query(
@@ -311,7 +336,7 @@ class PaymentRepository extends BaseRepository {
         [providerOrderId]
       );
       if (res.rows && res.rows[0]) {
-        return res.rows[0];
+        return this._enrichLockedPaymentWithAttempt(res.rows[0], providerOrderId, client);
       }
     } catch {
       // ignore
@@ -325,7 +350,9 @@ class PaymentRepository extends BaseRepository {
       if (attemptRes.rows && attemptRes.rows[0]) {
         const paymentId = attemptRes.rows[0].payment_id;
         const lockRes = await client.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
-        return lockRes.rows[0] || null;
+        if (lockRes.rows && lockRes.rows[0]) {
+          return this._enrichLockedPaymentWithAttempt(lockRes.rows[0], providerOrderId, client);
+        }
       }
     } catch {
       // ignore
@@ -356,7 +383,7 @@ class PaymentRepository extends BaseRepository {
         LEFT JOIN payment_attempts pa ON pa.payment_id = p.id
         WHERE p.booking_id = $1
           AND p.status IN ('initiated', 'pending', 'authorized', 'paid', 'CREATED', 'PENDING', 'SUCCESS')
-        ORDER BY p.created_at DESC
+        ORDER BY p.created_at DESC, pa.created_at DESC
         LIMIT 1
       `;
       const res = await runner.query(text, [bookingId]);
