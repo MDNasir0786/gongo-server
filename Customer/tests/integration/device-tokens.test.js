@@ -226,6 +226,21 @@ describe('Device Token APIs Integration Tests — Phase 11', () => {
       expect(res.status).toBe(400);
       expect(res.body.success).toBe(false);
     });
+
+    it('6b. rejects Expo push tokens and requires native FCM/APNs token', async () => {
+      const res = await request(app)
+        .post('/api/v1/customers/me/devices')
+        .set('Authorization', 'Bearer token-alice')
+        .send({
+          deviceToken: 'ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]',
+          platform: 'ANDROID',
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.code).toBe('VALIDATION_ERROR');
+      expect(res.body.message).toContain('Expo push tokens are not supported');
+    });
   });
 
   describe('GET /api/v1/customers/me/devices', () => {

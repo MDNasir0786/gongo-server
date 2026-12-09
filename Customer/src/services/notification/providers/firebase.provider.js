@@ -86,7 +86,10 @@ class FirebaseNotificationProvider extends NotificationProvider {
 
     const messaging = getFirebaseMessaging();
     if (!messaging) {
-      logger.warn('FCM messaging client not initialized; skipping push notification dispatch');
+      logger.warn('FCM messaging client not initialized; skipping push notification dispatch', {
+        tokenCount: tokens.length,
+        channelId,
+      });
       return {
         successCount: 0,
         failureCount: tokens.length,
@@ -104,10 +107,14 @@ class FirebaseNotificationProvider extends NotificationProvider {
         body,
       },
       data: formattedData,
+      android: {
+        priority: 'high',
+      },
     };
 
     if (sound && sound !== 'none') {
       message.android = {
+        priority: 'high',
         notification: {
           channelId: channelId || NOTIFICATION_CHANNELS.DEFAULT,
           sound,
@@ -120,17 +127,26 @@ class FirebaseNotificationProvider extends NotificationProvider {
           },
         },
       };
+    } else {
+      message.android = {
+        priority: 'high',
+        notification: {
+          channelId: channelId || NOTIFICATION_CHANNELS.DEFAULT,
+        },
+      };
     }
 
     try {
       const response = await messaging.sendEachForMulticast(message);
 
       const invalidTokens = [];
+      const errorCodesSet = new Set();
 
       if (Array.isArray(response.responses)) {
         response.responses.forEach((res, idx) => {
           if (!res.success && res.error) {
-            const errCode = res.error.code || '';
+            const errCode = res.error.code || 'FCM_UNKNOWN_ERROR';
+            errorCodesSet.add(errCode);
             if (INVALID_TOKEN_ERROR_CODES.has(errCode) || errCode.includes('registration-token')) {
               invalidTokens.push(tokens[idx]);
             }
@@ -138,21 +154,43 @@ class FirebaseNotificationProvider extends NotificationProvider {
         });
       }
 
-      logger.info('FCM multicast delivery result', {
-        successCount: response.successCount,
-        failureCount: response.failureCount,
-        invalidCount: invalidTokens.length,
-      });
+      const errorCodes = [...errorCodesSet];
 
-      return {
+      if (response.failureCount > 0) {
+        logger.warn('FCM multicast delivery had failures', {
+          successCount: response.successCount,
+          failureCount: response.failureCount,
+          invalidCount: invalidTokens.length,
+          errorCodes,
+          channelId,
+        });
+      } else {
+        logger.info('FCM multicast delivery result', {
+          successCount: response.successCount,
+          failureCount: response.failureCount,
+          invalidCount: invalidTokens.length,
+          channelId,
+        });
+      }
+
+      const result = {
         successCount: response.successCount,
         failureCount: response.failureCount,
         invalidTokens,
       };
+      if (errorCodes.length > 0) {
+        result.errorCodes = errorCodes;
+        if (response.successCount === 0) {
+          [result.reason] = errorCodes;
+        }
+      }
+      return result;
     } catch (err) {
       logger.error('FCM sendEachForMulticast failed with error', {
         error: err.message,
         code: err.code || 'FCM_SEND_ERROR',
+        tokenCount: tokens.length,
+        channelId,
       });
 
       return {

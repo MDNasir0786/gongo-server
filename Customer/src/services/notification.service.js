@@ -48,8 +48,10 @@ class NotificationService {
 
     logger.info('Customer device registered successfully', {
       customerId,
-      deviceId: device.id,
+      deviceRecordId: device.id,
       platform: device.platform,
+      hasDeviceId: Boolean(deviceId),
+      tokenLength: typeof deviceToken === 'string' ? deviceToken.length : 0,
     });
 
     return device;
@@ -144,10 +146,28 @@ class NotificationService {
 
     if (!activeDevices || activeDevices.length === 0) {
       // Customer has no active device registered; mark as PENDING/history saved
+      logger.warn('No active device tokens found for customer; in-app notification saved without FCM push', {
+        customerId,
+        notificationId: notification.id,
+        type,
+      });
       return notification;
     }
 
     const tokens = activeDevices.map((d) => d.deviceToken);
+    const fcmData = {
+      ...(data && typeof data === 'object' ? data : {}),
+      type,
+      notificationId: notification.id,
+    };
+
+    logger.info('Dispatching FCM push notification', {
+      customerId,
+      notificationId: notification.id,
+      type,
+      activeDeviceCount: tokens.length,
+      platforms: [...new Set(activeDevices.map((d) => String(d.platform || '').toUpperCase()).filter(Boolean))],
+    });
 
     // 4. Dispatch push notification via FCM provider
     try {
@@ -155,35 +175,59 @@ class NotificationService {
         tokens,
         title,
         body,
-        data,
+        data: fcmData,
         sound,
         channelId,
       });
 
       // Cleanup invalid tokens reported by FCM
       if (Array.isArray(result.invalidTokens) && result.invalidTokens.length > 0) {
+        logger.warn('Deactivating invalid or unregistered FCM device tokens', {
+          customerId,
+          notificationId: notification.id,
+          invalidTokenCount: result.invalidTokens.length,
+        });
         this.deviceTokenRepository
           .deactivateByTokens(result.invalidTokens)
           .catch((err) => logger.warn('Failed to deactivate invalid tokens', { error: err.message }));
       }
 
       if (result.successCount > 0) {
+        const sentAt = new Date().toISOString();
         await this.notificationRepository.updateDeliveryStatus(notification.id, {
           status: NOTIFICATION_STATUS.SENT,
-          sentAt: new Date().toISOString(),
+          sentAt,
         });
         notification.status = NOTIFICATION_STATUS.SENT;
-        notification.sentAt = new Date().toISOString();
+        notification.sentAt = sentAt;
+        logger.info('FCM push notification delivered', {
+          customerId,
+          notificationId: notification.id,
+          type,
+          successCount: result.successCount,
+          failureCount: result.failureCount,
+        });
       } else {
+        const failureReason = result.reason || 'All device deliveries failed';
         await this.notificationRepository.updateDeliveryStatus(notification.id, {
           status: NOTIFICATION_STATUS.FAILED,
-          failureReason: result.reason || 'All device deliveries failed',
+          failureReason,
         });
         notification.status = NOTIFICATION_STATUS.FAILED;
+        logger.error('FCM push notification delivery failed for all devices', {
+          customerId,
+          notificationId: notification.id,
+          type,
+          failureCount: result.failureCount,
+          reason: failureReason,
+          errorCodes: result.errorCodes || [],
+        });
       }
     } catch (err) {
       logger.error('Push notification delivery error', {
+        customerId,
         notificationId: notification.id,
+        type,
         error: err.message,
       });
 

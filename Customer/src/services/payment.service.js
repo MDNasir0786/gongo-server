@@ -2153,8 +2153,12 @@ class PaymentService {
           eventKey: `BOOKING_CONFIRMED:booking:${booking.id}:${customerId}`,
         });
       }
-    } catch {
-      // non-fatal
+    } catch (notifErr) {
+      logger.warn('Failed to dispatch dev bypass booking confirmation notification', {
+        bookingId: booking.id,
+        customerId,
+        error: notifErr.message,
+      });
     }
 
     const updatedBooking = await this.bookingRepository.findByIdAndCustomerId(bookingId, customerId);

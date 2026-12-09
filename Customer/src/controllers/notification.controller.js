@@ -3,6 +3,7 @@
 const notificationService = require('../services/notification.service');
 const { sendSuccess } = require('../utils/response');
 const { HTTP_STATUS } = require('../constants/http');
+const logger = require('../config/logger');
 
 /**
  * NotificationController — HTTP adapter for customer devices and notifications.
@@ -13,6 +14,13 @@ class NotificationController {
    */
   async registerDevice(req, res, next) {
     try {
+      logger.info('Received customer device registration request', {
+        requestId: res.locals?.requestId || null,
+        customerId: req.user?.id || null,
+        platform: req.body?.platform || null,
+        hasDeviceId: Boolean(req.body?.deviceId),
+        appVersion: req.body?.appVersion || null,
+      });
       const device = await notificationService.registerDevice(req.user.id, req.body);
       return sendSuccess(
         res,

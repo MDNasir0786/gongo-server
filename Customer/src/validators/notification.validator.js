@@ -2,6 +2,7 @@
 
 const { BadRequestError } = require('../errors');
 const { DEVICE_PLATFORM } = require('../constants/notification');
+const logger = require('../config/logger');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -44,17 +45,43 @@ function validateRegisterDevice(req, res, next) {
   const { deviceToken, platform, appVersion, deviceId } = body;
 
   if (!deviceToken || typeof deviceToken !== 'string' || deviceToken.trim().length === 0) {
+    logger.warn('Rejected device registration: missing deviceToken', {
+      requestId: res.locals?.requestId || null,
+      customerId: req.user?.id || null,
+    });
     return next(new BadRequestError('deviceToken is required and must be a string', 'VALIDATION_ERROR'));
   }
 
-  if (deviceToken.length < 10 || deviceToken.length > 500) {
+  const trimmedToken = deviceToken.trim();
+  if (trimmedToken.length < 10 || trimmedToken.length > 500) {
+    logger.warn('Rejected device registration: invalid deviceToken length', {
+      requestId: res.locals?.requestId || null,
+      customerId: req.user?.id || null,
+      tokenLength: trimmedToken.length,
+    });
     return next(new BadRequestError(
       'deviceToken must be between 10 and 500 characters',
       'VALIDATION_ERROR',
     ));
   }
 
+  if (/^Expo(nent)?PushToken\[/i.test(trimmedToken)) {
+    logger.warn('Rejected device registration: Expo push token supplied instead of native FCM/APNs token', {
+      requestId: res.locals?.requestId || null,
+      customerId: req.user?.id || null,
+      tokenLength: trimmedToken.length,
+    });
+    return next(new BadRequestError(
+      'Native FCM/APNs device token is required; Expo push tokens are not supported',
+      'VALIDATION_ERROR',
+    ));
+  }
+
   if (!platform || typeof platform !== 'string') {
+    logger.warn('Rejected device registration: missing platform', {
+      requestId: res.locals?.requestId || null,
+      customerId: req.user?.id || null,
+    });
     return next(new BadRequestError('platform is required and must be a string', 'VALIDATION_ERROR'));
   }
 
@@ -64,11 +91,16 @@ function validateRegisterDevice(req, res, next) {
     || normalizedPlatform === DEVICE_PLATFORM.IOS
   );
   if (!isSupportedPlatform) {
+    logger.warn('Rejected device registration: unsupported platform', {
+      requestId: res.locals?.requestId || null,
+      customerId: req.user?.id || null,
+      platform: normalizedPlatform,
+    });
     return next(new BadRequestError("platform must be either 'ANDROID' or 'IOS'", 'VALIDATION_ERROR'));
   }
 
   req.body.platform = normalizedPlatform;
-  req.body.deviceToken = deviceToken.trim();
+  req.body.deviceToken = trimmedToken;
 
   if (appVersion !== undefined && appVersion !== null) {
     if (typeof appVersion !== 'string' || appVersion.length > 50) {

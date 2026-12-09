@@ -1,6 +1,7 @@
 'use strict';
 
 const BaseRepository = require('./base.repository');
+const logger = require('../config/logger');
 
 /**
  * DeviceTokenRepository — manages customer device token persistence in Supabase user_devices table.
@@ -52,14 +53,15 @@ class DeviceTokenRepository extends BaseRepository {
     try {
       const text = `
         INSERT INTO user_devices (
-          user_id, device_token, platform, device_id, is_active, last_seen_at
+          user_id, device_token, platform, device_id, app_version, is_active, last_seen_at
         ) VALUES (
-          $1, $2, $3, $4, true, CURRENT_TIMESTAMP
+          $1, $2, $3, $4, $5, true, CURRENT_TIMESTAMP
         )
         ON CONFLICT (device_token) DO UPDATE SET
           user_id = EXCLUDED.user_id,
           platform = EXCLUDED.platform,
           device_id = COALESCE(EXCLUDED.device_id, user_devices.device_id),
+          app_version = COALESCE(EXCLUDED.app_version, user_devices.app_version),
           is_active = true,
           last_seen_at = CURRENT_TIMESTAMP,
           updated_at = CURRENT_TIMESTAMP
@@ -70,10 +72,88 @@ class DeviceTokenRepository extends BaseRepository {
         deviceToken,
         safePlatform,
         deviceId,
+        appVersion,
       ]);
       return DeviceTokenRepository.mapDto(res.rows[0]);
     } catch (err) {
-      if (err.message && (err.message.includes('user_devices') || err.message.includes('does not exist'))) {
+      const msg = err.message || '';
+      // Handle user_devices without a UNIQUE constraint on device_token (PostgreSQL 42P10)
+      if (err.code === '42P10' || msg.includes('unique or exclusion constraint')) {
+        logger.warn('user_devices missing unique constraint on device_token; using concurrency-safe fallback upsert', {
+          customerId,
+          platform: safePlatform,
+          pgCode: err.code || '42P10',
+        });
+
+        const updateSql = `
+          UPDATE user_devices
+          SET user_id = $1,
+              platform = $3,
+              device_id = COALESCE($4, device_id),
+              app_version = COALESCE($5, app_version),
+              is_active = true,
+              last_seen_at = CURRENT_TIMESTAMP,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE device_token = $2
+          RETURNING *
+        `;
+        const updated = await runner.query(updateSql, [
+          customerId,
+          deviceToken,
+          safePlatform,
+          deviceId,
+          appVersion,
+        ]);
+        if (updated.rows.length > 0) {
+          return DeviceTokenRepository.mapDto(updated.rows[0]);
+        }
+
+        const insertWhereNotExistsSql = `
+          INSERT INTO user_devices (
+            user_id, device_token, platform, device_id, app_version, is_active, last_seen_at
+          )
+          SELECT $1, $2, $3, $4, $5, true, CURRENT_TIMESTAMP
+          WHERE NOT EXISTS (
+            SELECT 1 FROM user_devices WHERE device_token = $2
+          )
+          RETURNING *
+        `;
+        try {
+          const inserted = await runner.query(insertWhereNotExistsSql, [
+            customerId,
+            deviceToken,
+            safePlatform,
+            deviceId,
+            appVersion,
+          ]);
+          if (inserted.rows.length > 0) {
+            return DeviceTokenRepository.mapDto(inserted.rows[0]);
+          }
+        } catch (insertErr) {
+          if (insertErr.code !== '23505') {
+            logger.error('user_devices fallback insert failed', {
+              customerId,
+              platform: safePlatform,
+              pgCode: insertErr.code || 'UNKNOWN',
+            });
+            throw insertErr;
+          }
+        }
+
+        // Concurrent request inserted first; retry UPDATE so ownership/activity are synced
+        const retriedUpdate = await runner.query(updateSql, [
+          customerId,
+          deviceToken,
+          safePlatform,
+          deviceId,
+          appVersion,
+        ]);
+        if (retriedUpdate.rows.length > 0) {
+          return DeviceTokenRepository.mapDto(retriedUpdate.rows[0]);
+        }
+      }
+
+      if (msg.includes('user_devices') || msg.includes('does not exist') || err.code === '42P01') {
         const text = `
           INSERT INTO customer_device_tokens (
             customer_id, device_token, platform, app_version, device_id, is_active, last_seen_at
@@ -99,6 +179,12 @@ class DeviceTokenRepository extends BaseRepository {
         ]);
         return DeviceTokenRepository.mapDto(res.rows[0]);
       }
+
+      logger.error('Failed to upsert customer device token', {
+        customerId,
+        platform: safePlatform,
+        pgCode: err.code || 'UNKNOWN',
+      });
       throw err;
     }
   }
@@ -114,7 +200,7 @@ class DeviceTokenRepository extends BaseRepository {
     const runner = client || this;
     try {
       const text = `
-        SELECT id, device_token, platform, device_id, is_active, last_seen_at, created_at, updated_at
+        SELECT id, device_token, platform, app_version, device_id, is_active, last_seen_at, created_at, updated_at
         FROM user_devices
         WHERE user_id = $1 AND is_active = true
         ORDER BY last_seen_at DESC
@@ -124,7 +210,7 @@ class DeviceTokenRepository extends BaseRepository {
         id: row.id,
         deviceToken: row.device_token,
         platform: row.platform,
-        appVersion: null,
+        appVersion: row.app_version || null,
         deviceId: row.device_id,
       }));
     } catch (err) {
