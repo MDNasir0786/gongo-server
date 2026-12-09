@@ -47,7 +47,7 @@ class NotificationValidator {
 
       options.offset = (options.page - 1) * options.limit;
 
-      // isRead
+      // isRead (also accept unreadOnly=true/false alias gracefully)
       if (query.isRead !== undefined && query.isRead !== null && query.isRead !== '') {
         if (query.isRead === 'true' || query.isRead === true) {
           options.isRead = true;
@@ -55,6 +55,14 @@ class NotificationValidator {
           options.isRead = false;
         } else {
           errors.push({ field: 'isRead', message: 'isRead must be a boolean (true or false)' });
+        }
+      } else if (query.unreadOnly !== undefined && query.unreadOnly !== null && query.unreadOnly !== '') {
+        if (query.unreadOnly === 'true' || query.unreadOnly === true) {
+          options.isRead = false;
+        } else if (query.unreadOnly === 'false' || query.unreadOnly === false) {
+          options.isRead = true;
+        } else {
+          errors.push({ field: 'unreadOnly', message: 'unreadOnly must be a boolean (true or false)' });
         }
       }
 

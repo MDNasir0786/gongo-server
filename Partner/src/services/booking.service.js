@@ -793,7 +793,26 @@ class BookingService {
 
       const verifiedAt = new Date().toISOString();
 
-      // Security Deposit collection check
+      // Security Deposit & Document Checklist confirmation check (authoritative DB amount only)
+      const isChecklistConfirmed = Boolean(
+        validated.handoverConfirmed === true
+        || payload.handoverConfirmed === true
+        || payload.handover_confirmed === true
+        || payload.documentsAndDepositConfirmed === true
+        || payload.documents_and_deposit_confirmed === true,
+      );
+
+      if (!isChecklistConfirmed) {
+        throw new ValidationError(
+          'Partner must confirm all required documents were checked and the security deposit was collected before handover.',
+          [{
+            field: 'handoverConfirmed',
+            message: 'Partner confirmation of documents and security deposit collection is required.',
+          }],
+          ERROR_CODES.VALIDATION_ERROR,
+        );
+      }
+
       const requiredDeposit = Number(booking.security_deposit || 0);
       if (requiredDeposit > 0) {
         const isAlreadyCollected = booking.deposit_collected === true || booking.deposit_status === 'COLLECTED';
@@ -811,25 +830,39 @@ class BookingService {
         }
       }
 
-      // Update pickup verification record
-      let pickupNotes = validated.notes || null;
+      // Record Partner attestation without mutating payments or marking payment gateway records paid
+      const partnerAttestation = {
+        handoverConfirmed: true,
+        documentsChecked: true,
+        depositCollectionAttested: requiredDeposit > 0 && (validated.depositCollected === true || payload.depositCollected === true || booking.deposit_collected === true),
+        attestedDepositAmount: requiredDeposit,
+        attestedAt: verifiedAt,
+        attestedBy: userId || partnerId,
+      };
+
+      const notesEnvelope = {
+        partnerNotes: null,
+        partnerAttestation,
+      };
       if (requiredDeposit > 0) {
-        const depositInfo = {
+        notesEnvelope.deposit = {
           amount: requiredDeposit,
           status: 'COLLECTED',
           collectedAt: verifiedAt,
           collectedBy: userId || partnerId,
         };
-        if (typeof validated.notes === 'string' && validated.notes.trim().startsWith('{')) {
-          try {
-            const parsed = JSON.parse(validated.notes);
-            pickupNotes = JSON.stringify({ ...parsed, deposit: depositInfo });
-          } catch {
-            pickupNotes = JSON.stringify({ partnerNotes: validated.notes, deposit: depositInfo });
-          }
-        } else {
-          pickupNotes = JSON.stringify({ partnerNotes: validated.notes || null, deposit: depositInfo });
+      }
+
+      let pickupNotes;
+      if (typeof validated.notes === 'string' && validated.notes.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(validated.notes);
+          pickupNotes = JSON.stringify({ ...parsed, ...notesEnvelope, partnerNotes: parsed.partnerNotes ?? null });
+        } catch {
+          pickupNotes = JSON.stringify({ ...notesEnvelope, partnerNotes: validated.notes });
         }
+      } else {
+        pickupNotes = JSON.stringify({ ...notesEnvelope, partnerNotes: validated.notes || null });
       }
 
       await this.bookingRepository.upsertPickupVerification(
@@ -892,6 +925,8 @@ class BookingService {
         metadata: {
           vehicleId: booking.vehicle_id,
           verifiedAt,
+          handoverConfirmed: true,
+          attestedDepositAmount: requiredDeposit,
         },
       });
 

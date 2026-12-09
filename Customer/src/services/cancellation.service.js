@@ -909,6 +909,51 @@ class CancellationService {
         });
       }
 
+      // 9b. Notify Partner of booking cancellation (for paid/confirmed/active bookings)
+      let targetPartnerId = booking.partner_id || booking.partnerId || null;
+      if (!targetPartnerId && booking.vehicle_id) {
+        try {
+          const vPartnerRes = await this.bookingRepository?.query?.(
+            'SELECT partner_id FROM vehicles WHERE id = $1 LIMIT 1',
+            [booking.vehicle_id],
+          );
+          targetPartnerId = vPartnerRes?.rows?.[0]?.partner_id || null;
+        } catch {
+          targetPartnerId = null;
+        }
+      }
+      const wasPaidOrConfirmed =
+        !isDeclinePayment &&
+        (String(booking.payment_status || '').toUpperCase() === 'PAID' ||
+          originalPaidAmount > 0 ||
+          ['CONFIRMED', 'PAYMENT_COMPLETED', 'ACTIVE', 'PICKUP_SCHEDULED'].includes(statusUpper));
+
+      if (targetPartnerId && wasPaidOrConfirmed) {
+        try {
+          const partnerNotificationService = require('./partner-notification.service');
+          await partnerNotificationService.notifyPartner({
+            partnerId: targetPartnerId,
+            type: NOTIFICATION_TYPES.BOOKING_CANCELLED,
+            title: 'Booking Cancelled by Customer',
+            body: displayBookingRef
+              ? `Customer cancelled booking ${displayBookingRef}.`
+              : 'A customer cancelled a confirmed booking for your vehicle.',
+            payload: {
+              bookingId,
+              bookingReference: displayBookingRef,
+              reason: cancelReason || null,
+            },
+            eventKey: `BOOKING_CANCELLED:booking:${bookingId}:${targetPartnerId}`,
+          });
+        } catch (partnerNotifErr) {
+          logger.warn('Failed to send partner cancellation notification', {
+            bookingId,
+            partnerId: targetPartnerId,
+            error: partnerNotifErr.message,
+          });
+        }
+      }
+
       // 10. Fetch clean mapped DTO
       let mappedBooking = await this.bookingRepository.findByIdAndCustomerId(bookingId, customerId);
       if (mappedBooking) {

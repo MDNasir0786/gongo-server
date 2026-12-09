@@ -1291,18 +1291,58 @@ class PaymentService {
       }
 
       let bRes = null;
+      // Clean booking, partner, and vehicle metadata lookup (isolated from earnings/commission tables
+      // so Notification delivery NEVER fails if earnings or commission_rules queries fail).
+      try {
+        await withSavepoint(client, 'sp_booking_meta', async () => {
+          bRes = await client.query(
+            `SELECT b.id, b.booking_reference, b.booking_number,
+                    COALESCE(b.partner_id, v.partner_id) AS partner_id,
+                    b.subtotal, NULL::numeric AS rental_amount, b.total_amount, b.created_at,
+                    v.id AS vehicle_id,
+                    COALESCE(NULLIF(TRIM(CONCAT_WS(' ', v.brand, v.model)), ''), v.vehicle_description, 'Vehicle') AS vehicle_name,
+                    vc.id AS category_id
+             FROM bookings b
+             LEFT JOIN vehicles v ON v.id = b.vehicle_id
+             LEFT JOIN vehicle_models vm ON vm.id = v.model_id
+             LEFT JOIN vehicle_categories vc ON (
+               vc.id = vm.category_id
+               OR vc.code = UPPER(v.category)
+               OR UPPER(vc.name) = UPPER(v.category)
+             )
+             WHERE b.id = $1`,
+            [lockedPayment.booking_id],
+          );
+        });
+      } catch (metaErr) {
+        logger.warn('Primary booking metadata join failed; falling back to base bookings lookup', {
+          bookingId: lockedPayment.booking_id,
+          error: metaErr.message,
+        });
+        try {
+          await withSavepoint(client, 'sp_booking_meta_fallback', async () => {
+            bRes = await client.query(
+              `SELECT b.id, b.booking_reference, b.booking_number, b.partner_id,
+                      b.subtotal, NULL::numeric AS rental_amount, b.total_amount, b.created_at,
+                      b.vehicle_id, NULL::text AS vehicle_name, NULL::uuid AS category_id
+               FROM bookings b
+               WHERE b.id = $1`,
+              [lockedPayment.booking_id],
+            );
+          });
+        } catch (fbErr) {
+          logger.warn('Fallback booking metadata lookup failed', {
+            bookingId: lockedPayment.booking_id,
+            error: fbErr.message,
+          });
+        }
+      }
+
       // Real-time synchronization of Partner earnings and wallet pending balance.
       // Best-effort: the savepoint keeps a failure here from aborting the payment update.
       try {
         await withSavepoint(client, 'sp_partner_earnings', async () => {
-          bRes = await client.query(
-            `SELECT b.id, b.booking_reference, b.booking_number, COALESCE(b.partner_id, v.partner_id) AS partner_id, b.subtotal, NULL::numeric AS rental_amount, b.total_amount, b.created_at, v.id AS vehicle_id, v.category_id, v.vehicle_name
-           FROM bookings b
-           JOIN vehicles v ON v.id = b.vehicle_id
-           WHERE b.id = $1`,
-            [lockedPayment.booking_id],
-          );
-          if (bRes.rows && bRes.rows[0] && bRes.rows[0].partner_id) {
+          if (bRes && bRes.rows && bRes.rows[0] && bRes.rows[0].partner_id) {
             const partnerId = bRes.rows[0].partner_id;
             const bookingAmt = Number(lockedPayment.amount || bRes.rows[0].rental_amount || bRes.rows[0].subtotal || bRes.rows[0].total_amount || 0);
             const bCreatedAt = bRes.rows[0].created_at || new Date();
@@ -1463,6 +1503,12 @@ class PaymentService {
         if (partnerId) {
           const partnerNotificationService = require('./partner-notification.service');
           const vName = bRes?.rows?.[0]?.vehicle_name || 'your vehicle';
+          logger.info('Dispatching BOOKING_CONFIRMED notification to Partner', {
+            partnerId,
+            bookingId: lockedPayment.booking_id,
+            bookingReference: bookingRef,
+            paymentId: lockedPayment.id,
+          });
           await partnerNotificationService.notifyPartner({
             partnerId,
             type: NOTIFICATION_TYPES.BOOKING_CONFIRMED,
@@ -1480,6 +1526,11 @@ class PaymentService {
               vehicleName: vName,
             },
             eventKey: `BOOKING_CONFIRMED:booking:${lockedPayment.booking_id}:${partnerId}`,
+          });
+        } else {
+          logger.warn('Skipped Partner BOOKING_CONFIRMED notification: partnerId not found on booking', {
+            bookingId: lockedPayment.booking_id,
+            paymentId: lockedPayment.id,
           });
         }
       } catch (err) {
@@ -2135,7 +2186,7 @@ class PaymentService {
     try {
       const partnerId = booking.partnerId || booking.partner_id;
       if (partnerId) {
-        const vName = booking.vehicle?.vehicleName || 'Vehicle';
+        const vName = booking.vehicle?.vehicleName || booking.vehicleName || 'Vehicle';
         const partnerTitle = 'New Booking Received (Dev Bypass)';
         const partnerBody = `Booking #${booking.bookingNumber || booking.id} for ${vName} confirmed via Dev Bypass. Amount: ₹${onlinePaymentAmount}`;
         const partnerPayload = { bookingId: booking.id, amount: onlinePaymentAmount, vehicleName: vName };

@@ -209,6 +209,10 @@ class BookingValidator {
       'photos',
       'depositCollected',
       'deposit_collected',
+      'handoverConfirmed',
+      'handover_confirmed',
+      'documentsAndDepositConfirmed',
+      'documents_and_deposit_confirmed',
     ]);
 
     const keys = Object.keys(payload);
@@ -284,6 +288,25 @@ class BookingValidator {
       }
     }
 
+    // 6. Explicit Partner confirmation that documents were checked and deposit collected
+    let rawHandoverConfirmed = payload.handoverConfirmed;
+    if (rawHandoverConfirmed === undefined) {
+      rawHandoverConfirmed = payload.handover_confirmed;
+    }
+    if (rawHandoverConfirmed === undefined) {
+      rawHandoverConfirmed = payload.documentsAndDepositConfirmed;
+    }
+    if (rawHandoverConfirmed === undefined) {
+      rawHandoverConfirmed = payload.documents_and_deposit_confirmed;
+    }
+
+    if (rawHandoverConfirmed !== true) {
+      errors.push({
+        field: 'handoverConfirmed',
+        message: 'Partner must confirm that all required documents were checked and the security deposit was collected before handover.',
+      });
+    }
+
     if (errors.length > 0) {
       throw new ValidationError(
         'Invalid pickup verification parameters',
@@ -305,6 +328,7 @@ class BookingValidator {
       fuelLevelStart: sanitizedFuel,
       notes: sanitizedNotes,
       photos: sanitizedPhotos,
+      handoverConfirmed: true,
       ...(sanitizedDepositCollected !== undefined ? { depositCollected: sanitizedDepositCollected } : {}),
     };
   }

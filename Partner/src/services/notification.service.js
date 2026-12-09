@@ -135,6 +135,13 @@ class NotificationService {
       token,
       platform,
     );
+    logger.info('Partner FCM device token registered', {
+      partnerId,
+      deviceRecordId: record.id,
+      platform: record.platform,
+      tokenLength: String(token || '').trim().length,
+      isActive: record.is_active,
+    });
     return {
       id: record.id,
       partnerId: record.partner_id,
@@ -155,6 +162,10 @@ class NotificationService {
   async removeDeviceToken(partnerId, payload) {
     const { token } = payload;
     const removed = await this.notificationRepository.removeDeviceToken(partnerId, token);
+    logger.info('Partner FCM device token removal processed', {
+      partnerId,
+      removed: Boolean(removed),
+    });
     return { removed };
   }
 
@@ -227,6 +238,17 @@ class NotificationService {
         data,
         sound,
         channelId,
+      });
+
+      logger.info('Partner notification FCM send completed', {
+        partnerId,
+        notificationId: notification.id || null,
+        type,
+        tokenCount: tokens.length,
+        successCount: pushResult?.successCount || 0,
+        failureCount: pushResult?.failureCount || 0,
+        errorCodes: pushResult?.errorCodes || [],
+        reason: pushResult?.reason || null,
       });
 
       if (Array.isArray(pushResult?.invalidTokens) && pushResult.invalidTokens.length > 0) {

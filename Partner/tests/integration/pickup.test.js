@@ -164,7 +164,7 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
       const res = await request(app)
         .post(`/api/v1/partner/bookings/${booking1Id}/pickup/verify`)
         .set('Authorization', 'Bearer partner-2-token')
-        .send({ otp: '4829' });
+        .send({ otp: '4829', handoverConfirmed: true });
 
       expect(res.status).toBe(404);
       expect(res.body.success).toBe(false);
@@ -230,6 +230,7 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
           odometerStart: 12500,
           fuelLevelStart: 'FULL',
           depositCollected: true,
+          handoverConfirmed: true,
         });
 
       expect(res.status).toBe(200);
@@ -261,7 +262,7 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
       const res = await request(app)
         .post(`/api/v1/partner/bookings/${booking1Id}/pickup/verify`)
         .set('Authorization', 'Bearer partner-1-token')
-        .send({ otp: '0000' });
+        .send({ otp: '0000', handoverConfirmed: true });
 
       expect(res.status).toBe(400);
       expect(res.body.success).toBe(false);
@@ -300,10 +301,12 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
       const res = await request(app)
         .post(`/api/v1/partner/bookings/${booking1Id}/pickup/verify`)
         .set('Authorization', 'Bearer partner-1-token')
+        .set('Accept', 'application/json')
         .send({
           otp: '4829',
           odometerStart: 12500,
           fuelLevelStart: 'FULL',
+          handoverConfirmed: true,
         });
 
       expect(res.status).toBe(400);
@@ -346,6 +349,7 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
         .send({
           otp: '4829',
           depositCollected: true,
+          handoverConfirmed: true,
           odometerStart: 12500,
           fuelLevelStart: 'FULL',
         });
@@ -389,6 +393,7 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
         .set('Authorization', 'Bearer partner-1-token')
         .send({
           otp: '4829',
+          handoverConfirmed: true,
           odometerStart: 12500,
           fuelLevelStart: 'FULL',
         });
@@ -397,6 +402,46 @@ describe('Integration: Pickup & Active Rental Lifecycle API', () => {
       expect(res.body.success).toBe(true);
       expect(res.body.data.securityDeposit).toBe(0);
       expect(res.body.data.depositStatus).toBeNull();
+    });
+
+    it('rejects handover when handoverConfirmed confirmation checkbox is false or omitted', async () => {
+      const resMissing = await request(app)
+        .post(`/api/v1/partner/bookings/${booking1Id}/pickup/verify`)
+        .set('Authorization', 'Bearer partner-1-token')
+        .send({
+          otp: '4829',
+          depositCollected: true,
+        });
+
+      expect(resMissing.status).toBe(400);
+      expect(resMissing.body.success).toBe(false);
+      expect(resMissing.body.error.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+
+      const resFalse = await request(app)
+        .post(`/api/v1/partner/bookings/${booking1Id}/pickup/verify`)
+        .set('Authorization', 'Bearer partner-1-token')
+        .send({
+          otp: '4829',
+          depositCollected: true,
+          handoverConfirmed: false,
+        });
+
+      expect(resFalse.status).toBe(400);
+      expect(resFalse.body.success).toBe(false);
+    });
+
+    it('rejects client-supplied securityDeposit overrides on pickup/verify', async () => {
+      const res = await request(app)
+        .post(`/api/v1/partner/bookings/${booking1Id}/pickup/verify`)
+        .set('Authorization', 'Bearer partner-1-token')
+        .send({
+          otp: '4829',
+          handoverConfirmed: true,
+          securityDeposit: 0,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
     });
   });
 

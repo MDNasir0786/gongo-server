@@ -45,6 +45,19 @@ describe('Unit: NotificationValidator', () => {
 
       expect(next).toHaveBeenCalledWith(expect.any(ValidationError));
     });
+
+    it('maps unreadOnly alias when isRead is omitted', () => {
+      req.query = { unreadOnly: 'true', page: '2', limit: '10' };
+      notificationValidator.validateNotificationListQuery(req, res, next);
+
+      expect(next).toHaveBeenCalledWith();
+      expect(req.validatedQuery).toEqual({
+        page: 2,
+        limit: 10,
+        offset: 10,
+        isRead: false,
+      });
+    });
   });
 
   describe('validateNotificationIdParam', () => {

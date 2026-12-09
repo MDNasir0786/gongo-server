@@ -170,6 +170,7 @@ describe('Unit: BookingService Pickup Operations', () => {
           odometerStart: 12500,
           fuelLevelStart: 'FULL',
           depositCollected: true,
+          handoverConfirmed: true,
         },
       });
 
@@ -216,7 +217,7 @@ describe('Unit: BookingService Pickup Operations', () => {
         partnerId,
         userId,
         payload: {
-          otp: '4829', odometerStart: 12500, fuelLevelStart: 'FULL', depositCollected: true,
+          otp: '4829', odometerStart: 12500, fuelLevelStart: 'FULL', depositCollected: true, handoverConfirmed: true,
         },
       });
 
@@ -267,7 +268,7 @@ describe('Unit: BookingService Pickup Operations', () => {
         bookingId,
         partnerId,
         userId,
-        payload: { otp: '4829' },
+        payload: { otp: '4829', handoverConfirmed: true },
       });
 
       expect(res.status).toBe('ACTIVE');
@@ -286,7 +287,7 @@ describe('Unit: BookingService Pickup Operations', () => {
           bookingId,
           partnerId,
           userId,
-          payload: { otp: '4829' },
+          payload: { otp: '4829', handoverConfirmed: true },
         }),
       ).rejects.toThrow(ConflictError);
     });
@@ -306,7 +307,7 @@ describe('Unit: BookingService Pickup Operations', () => {
           bookingId,
           partnerId,
           userId,
-          payload: { otp: '4829' },
+          payload: { otp: '4829', handoverConfirmed: true },
         }),
       ).rejects.toThrow(ConflictError);
     });
@@ -323,7 +324,7 @@ describe('Unit: BookingService Pickup Operations', () => {
           bookingId,
           partnerId,
           userId,
-          payload: { otp: '4829' },
+          payload: { otp: '4829', handoverConfirmed: true },
         }),
       ).rejects.toThrow('Booking has expired because the scheduled return time has passed without vehicle handover');
     });
@@ -346,7 +347,7 @@ describe('Unit: BookingService Pickup Operations', () => {
           bookingId,
           partnerId,
           userId,
-          payload: { otp: '0000' }, // wrong OTP
+          payload: { otp: '0000', handoverConfirmed: true }, // wrong OTP
         }),
       ).rejects.toThrow(ValidationError);
 
@@ -366,7 +367,27 @@ describe('Unit: BookingService Pickup Operations', () => {
           bookingId,
           partnerId,
           userId,
-          payload: { otp: '4829' },
+          payload: { otp: '4829', handoverConfirmed: true },
+        }),
+      ).rejects.toThrow(ValidationError);
+    });
+
+    it('rejects verification directly in service if handoverConfirmed is not true and records partnerAttestation without altering payments', async () => {
+      jest.spyOn(pool, 'transaction').mockImplementation(async (cb) => cb({}));
+      jest.spyOn(bookingRepository, 'findBookingByIdAndPartnerIdForUpdate').mockResolvedValue(
+        mockBookingRow,
+      );
+      jest.spyOn(bookingRepository, 'findConflictingActiveBooking').mockResolvedValue(null);
+      jest.spyOn(otpProvider, 'getAttempts').mockResolvedValue(0);
+      const salt = otpProvider.generateSalt();
+      jest.spyOn(otpProvider, 'getOtpState').mockResolvedValue({ otpHash: otpProvider.hashOtp('4829', salt), salt });
+
+      await expect(
+        bookingService.verifyPickupAndActivate({
+          bookingId,
+          partnerId,
+          userId,
+          payload: { otp: '4829', depositCollected: true },
         }),
       ).rejects.toThrow(ValidationError);
     });

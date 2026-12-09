@@ -80,6 +80,17 @@ class PartnerNotificationDispatcher {
         channelId: PARTNER_NOTIFICATION_CHANNEL,
       });
 
+      logger.info('Partner FCM dispatch attempt completed', {
+        partnerId,
+        notificationId: notificationId || null,
+        type,
+        tokenCount: tokens.length,
+        successCount: pushResult?.successCount || 0,
+        failureCount: pushResult?.failureCount || 0,
+        errorCodes: pushResult?.errorCodes || [],
+        reason: pushResult?.reason || null,
+      });
+
       if (Array.isArray(pushResult?.invalidTokens) && pushResult.invalidTokens.length > 0) {
         try {
           await this.pool.query(
@@ -150,8 +161,20 @@ class PartnerNotificationDispatcher {
 
       const created = res?.rows?.[0] || null;
       if (!created) {
+        logger.info('Partner notification skipped as duplicate eventKey', {
+          partnerId,
+          type,
+          eventKey,
+        });
         return { created: null, pushResult: null };
       }
+
+      logger.info('Partner notification record persisted; triggering FCM dispatch', {
+        partnerId,
+        notificationId: created.id,
+        type,
+        eventKey,
+      });
 
       const pushResult = await this.dispatchPushOnly({
         partnerId,
