@@ -207,6 +207,7 @@ class BookingService {
       const endDate = new Date(endAt);
 
       // 3. Transactional execution with vehicle row locking
+      let pendingPartnerPush = null;
       const booking = await this.bookingRepository.transaction(async (client) => {
         // Lock vehicle row FOR UPDATE
         const vehicle = await this.bookingRepository.lockVehicleForBooking(vehicleId, client);
@@ -396,29 +397,46 @@ class BookingService {
               INSERT INTO partner_notifications (
                 partner_id, type, title, body, payload, event_key
               ) VALUES ($1, $2, $3, $4, $5, $6)
-              ON CONFLICT (partner_id, event_key) DO NOTHING;
+              ON CONFLICT (partner_id, event_key) DO NOTHING
+              RETURNING id;
             `;
             const vName = created.vehicle?.vehicleName || vehicle.vehicle_name || 'Vehicle';
-            await client.query(partnerNotifSql, [
-              created.partnerId || vehicle.partner_id,
+            const targetPartnerId = created.partnerId || vehicle.partner_id;
+            const partnerTitle = 'New Booking Received';
+            const partnerBody = `New booking #${created.bookingNumber || created.id} for ${vName} received. Amount: ₹${totalAmount}`;
+            const partnerPayload = {
+              bookingId: created.id,
+              bookingNumber: created.bookingNumber,
+              vehicleId,
+              vehicleName: vName,
+              customerId,
+              pickupDateTime: startAt,
+              returnDateTime: endAt,
+              amount: paymentAmount,
+              paymentStatus: 'PAID',
+              bookingStatus: 'CONFIRMED',
+              paymentReference: devPaymentRef,
+            };
+            const partnerEventKey = `BOOKING_CREATED:booking:${created.id}:${targetPartnerId}`;
+            const pnRes = await client.query(partnerNotifSql, [
+              targetPartnerId,
               'BOOKING_CREATED',
-              'New Booking Received',
-              `New booking #${created.bookingNumber || created.id} for ${vName} received. Amount: ₹${totalAmount}`,
-              JSON.stringify({
-                bookingId: created.id,
-                bookingNumber: created.bookingNumber,
-                vehicleId,
-                vehicleName: vName,
-                customerId,
-                pickupDateTime: startAt,
-                returnDateTime: endAt,
-                amount: paymentAmount,
-                paymentStatus: 'PAID',
-                bookingStatus: 'CONFIRMED',
-                paymentReference: devPaymentRef,
-              }),
-              `BOOKING_CREATED:booking:${created.id}:${created.partnerId || vehicle.partner_id}`,
+              partnerTitle,
+              partnerBody,
+              JSON.stringify(partnerPayload),
+              partnerEventKey,
             ]);
+            if (pnRes?.rows?.[0]?.id) {
+              pendingPartnerPush = {
+                partnerId: targetPartnerId,
+                notificationId: pnRes.rows[0].id,
+                type: 'BOOKING_CREATED',
+                title: partnerTitle,
+                body: partnerBody,
+                payload: partnerPayload,
+                eventKey: partnerEventKey,
+              };
+            }
           } catch (notifErr) {
             logger.warn('Failed to insert partner notification', { error: notifErr.message });
           }
@@ -579,6 +597,18 @@ class BookingService {
           bookingReference: booking.bookingReference,
           error: err.message,
         });
+      }
+
+      if (pendingPartnerPush) {
+        try {
+          const partnerNotificationService = require('./partner-notification.service');
+          await partnerNotificationService.dispatchPushOnly(pendingPartnerPush);
+        } catch (partnerNotifErr) {
+          logger.warn('Failed to dispatch partner FCM push for new booking', {
+            bookingId: booking.id,
+            error: partnerNotifErr.message,
+          });
+        }
       }
 
       return { booking, isIdempotentReplay: false };
@@ -794,6 +824,33 @@ class BookingService {
         bookingReference: displayRef,
         error: err.message,
       });
+    }
+
+    const partnerId = cancelled.partnerId || cancelled.partner_id || booking.partnerId || booking.partner_id;
+    if (partnerId) {
+      try {
+        const partnerNotificationService = require('./partner-notification.service');
+        await partnerNotificationService.notifyPartner({
+          partnerId,
+          type: NOTIFICATION_TYPES.BOOKING_CANCELLED,
+          title: 'Booking Cancelled by Customer',
+          body: displayRef
+            ? `Customer cancelled booking ${displayRef}.`
+            : 'A customer cancelled a booking for your vehicle.',
+          payload: {
+            bookingId,
+            bookingReference: displayRef,
+            reason: reason || null,
+          },
+          eventKey: `BOOKING_CANCELLED:booking:${bookingId}:${partnerId}`,
+        });
+      } catch (partnerErr) {
+        logger.warn('Failed to notify partner of booking cancellation', {
+          bookingId,
+          partnerId,
+          error: partnerErr.message,
+        });
+      }
     }
 
     return cancelled;

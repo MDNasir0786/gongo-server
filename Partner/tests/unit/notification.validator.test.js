@@ -88,5 +88,12 @@ describe('Unit: NotificationValidator', () => {
 
       expect(next).toHaveBeenCalledWith(expect.any(ValidationError));
     });
+
+    it('rejects Expo push tokens and enforces native FCM/APNs tokens', () => {
+      req.body = { token: 'ExponentPushToken[abcdef123456]', platform: 'android' };
+      notificationValidator.validateDeviceTokenPayload(req, res, next);
+
+      expect(next).toHaveBeenCalledWith(expect.any(ValidationError));
+    });
   });
 });

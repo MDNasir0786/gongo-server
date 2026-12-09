@@ -25,6 +25,7 @@ const { NotFoundError, BadRequestError } = require('../errors');
 const logger = require('../config/logger');
 const metrics = require('../utils/metrics');
 const outboxService = require('./outbox.service');
+const notificationService = require('./notification.service');
 
 /**
  * PaymentService — Orchestrates post-rental settlement lookups, payment audit history,
@@ -684,7 +685,7 @@ class PaymentService {
         await client.query('COMMIT');
 
         try {
-          await this.notificationRepository.createNotification({
+          const createdNotif = await this.notificationRepository.createNotification({
             partnerId: payout.partner_id,
             type: 'PAYOUT_COMPLETED',
             title: 'Payout Disbursed',
@@ -692,6 +693,9 @@ class PaymentService {
             payload: { payoutId: payout.id, amount: payout.amount, transferId },
             eventKey: `PAYOUT_COMPLETED:${payout.id}`,
           });
+          if (createdNotif && (createdNotif.partner_id || createdNotif.partnerId)) {
+            await notificationService.sendPushForNotification(createdNotif);
+          }
         } catch (notifErr) {
           logger.warn('Failed to dispatch payout success notification', {
             error: notifErr.message,
@@ -756,7 +760,7 @@ class PaymentService {
         await client.query('COMMIT');
 
         try {
-          await this.notificationRepository.createNotification({
+          const createdNotif = await this.notificationRepository.createNotification({
             partnerId: payout.partner_id,
             type: 'PAYOUT_FAILED',
             title: 'Payout Failed & Balance Restored',
@@ -764,6 +768,9 @@ class PaymentService {
             payload: { payoutId: payout.id, amount: payout.amount, failureReason },
             eventKey: `PAYOUT_FAILED:${payout.id}`,
           });
+          if (createdNotif && (createdNotif.partner_id || createdNotif.partnerId)) {
+            await notificationService.sendPushForNotification(createdNotif);
+          }
         } catch (notifErr) {
           logger.warn('Failed to dispatch payout failure notification', {
             error: notifErr.message,

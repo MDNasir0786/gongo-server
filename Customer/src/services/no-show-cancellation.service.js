@@ -234,20 +234,25 @@ class NoShowAutoCancellationService {
         }
 
         // 6. Partner Notification record (idempotent via unique constraint)
+        let partnerNotifCreated = false;
+        const partnerNotifTitle = 'Booking Expired (No-Show)';
+        const partnerNotifBody = `Booking ${displayRef} expired as the customer did not pick up the vehicle.`;
         if (booking.partner_id) {
           try {
-            await client.query(
+            const pnRes = await client.query(
               `INSERT INTO partner_notifications (
                  id, partner_id, type, title, body, payload, event_key, created_at
                ) VALUES (
-                 $1, $2, 'BOOKING_EXPIRED', 'Booking Expired (No-Show)',
-                 $3, $4, $5, CURRENT_TIMESTAMP
+                 $1, $2, 'BOOKING_EXPIRED', $3,
+                 $4, $5, $6, CURRENT_TIMESTAMP
                )
-               ON CONFLICT (partner_id, event_key) DO NOTHING`,
+               ON CONFLICT (partner_id, event_key) DO NOTHING
+               RETURNING id`,
               [
                 partnerNotifId,
                 booking.partner_id,
-                `Booking ${displayRef} expired as the customer did not pick up the vehicle.`,
+                partnerNotifTitle,
+                partnerNotifBody,
                 JSON.stringify({
                   bookingId: booking.id,
                   bookingReference: displayRef,
@@ -256,6 +261,7 @@ class NoShowAutoCancellationService {
                 eventKey,
               ],
             );
+            partnerNotifCreated = Boolean(pnRes?.rows?.[0]?.id);
           } catch (pnErr) {
             this.logger.warn('Failed to insert partner no-show notification', {
               bookingId: booking.id,
@@ -271,6 +277,9 @@ class NoShowAutoCancellationService {
           partnerId: booking.partner_id,
           vehicleId: booking.vehicle_id,
           eventKey,
+          partnerNotifId: partnerNotifCreated ? partnerNotifId : null,
+          partnerNotifTitle,
+          partnerNotifBody,
         });
       }
 
@@ -311,6 +320,31 @@ class NoShowAutoCancellationService {
             this.logger.warn('Failed to send customer no-show notification', {
               bookingId: item.id,
               error: notifErr.message,
+            });
+          }
+        }
+
+        if (item.partnerId && item.partnerNotifId) {
+          try {
+            const partnerNotificationService = require('./partner-notification.service');
+            await partnerNotificationService.dispatchPushOnly({
+              partnerId: item.partnerId,
+              notificationId: item.partnerNotifId,
+              type: 'BOOKING_EXPIRED',
+              title: item.partnerNotifTitle || 'Booking Expired (No-Show)',
+              body: item.partnerNotifBody || `Booking ${item.bookingReference} expired as the customer did not pick up the vehicle.`,
+              payload: {
+                bookingId: item.id,
+                bookingReference: item.bookingReference,
+                reason: 'NO_SHOW_EXPIRED',
+              },
+              eventKey: item.eventKey,
+            });
+          } catch (partnerPushErr) {
+            this.logger.warn('Failed to send partner no-show FCM push', {
+              bookingId: item.id,
+              partnerId: item.partnerId,
+              error: partnerPushErr.message,
             });
           }
         }

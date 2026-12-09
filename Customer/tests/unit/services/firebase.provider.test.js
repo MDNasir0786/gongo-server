@@ -165,5 +165,49 @@ describe('Notification Provider Unit Tests — Phase 11', () => {
       expect(res.failureCount).toBe(2);
       expect(res.reason).toBe('Network timeout connecting to FCM');
     });
+
+    it('10. includes Android small notification icon and accent color in FCM payload while preserving channel and sound', async () => {
+      const mockMessaging = {
+        sendEachForMulticast: jest.fn().mockResolvedValue({
+          successCount: 1,
+          failureCount: 0,
+          responses: [{ success: true, messageId: 'msg-icon-1' }],
+        }),
+      };
+      setMockFirebaseMessaging(mockMessaging);
+
+      await firebaseProvider.sendMulticast({
+        tokens: ['valid_tok'],
+        title: 'Booking Confirmed',
+        body: 'Your booking is confirmed',
+        sound: 'gongo_booking_confirmed',
+        channelId: 'gongo_rental_notifications',
+      });
+
+      const sentMessage = mockMessaging.sendEachForMulticast.mock.calls[0][0];
+      expect(sentMessage.android.notification).toEqual({
+        channelId: 'gongo_rental_notifications',
+        icon: 'notification_icon',
+        color: '#000000',
+        sound: 'gongo_booking_confirmed',
+      });
+      expect(sentMessage.apns.payload.aps.sound).toBe('gongo_booking_confirmed.wav');
+
+      await firebaseProvider.sendMulticast({
+        tokens: ['valid_tok'],
+        title: 'Support Update',
+        body: 'Agent replied',
+        sound: 'none',
+        channelId: 'gongo_support_notifications',
+      });
+
+      const supportMessage = mockMessaging.sendEachForMulticast.mock.calls[1][0];
+      expect(supportMessage.android.notification).toEqual({
+        channelId: 'gongo_support_notifications',
+        icon: 'notification_icon',
+        color: '#000000',
+      });
+      expect(supportMessage.apns).toBeUndefined();
+    });
   });
 });

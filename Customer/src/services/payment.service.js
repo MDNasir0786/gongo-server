@@ -1296,7 +1296,7 @@ class PaymentService {
       try {
         await withSavepoint(client, 'sp_partner_earnings', async () => {
           bRes = await client.query(
-            `SELECT b.id, b.booking_reference, b.booking_number, COALESCE(b.partner_id, v.partner_id) AS partner_id, b.subtotal, NULL::numeric AS rental_amount, b.total_amount, b.created_at, v.id AS vehicle_id, v.category_id
+            `SELECT b.id, b.booking_reference, b.booking_number, COALESCE(b.partner_id, v.partner_id) AS partner_id, b.subtotal, NULL::numeric AS rental_amount, b.total_amount, b.created_at, v.id AS vehicle_id, v.category_id, v.vehicle_name
            FROM bookings b
            JOIN vehicles v ON v.id = b.vehicle_id
            WHERE b.id = $1`,
@@ -1458,6 +1458,30 @@ class PaymentService {
           },
           eventKey: `BOOKING_CONFIRMED:booking:${lockedPayment.booking_id}:${lockedPayment.customer_id}`,
         });
+
+        const partnerId = bRes?.rows?.[0]?.partner_id;
+        if (partnerId) {
+          const partnerNotificationService = require('./partner-notification.service');
+          const vName = bRes?.rows?.[0]?.vehicle_name || 'your vehicle';
+          await partnerNotificationService.notifyPartner({
+            partnerId,
+            type: NOTIFICATION_TYPES.BOOKING_CONFIRMED,
+            title: 'New Booking Confirmed',
+            body: bookingRef
+              ? `Booking ${bookingRef} for ${vName} is confirmed! Payment ₹${lockedPayment.amount} received.`
+              : `A new booking for ${vName} is confirmed! Payment ₹${lockedPayment.amount} received.`,
+            payload: {
+              bookingId: lockedPayment.booking_id,
+              bookingReference: bookingRef,
+              orderReference: displayOrderRef,
+              paymentId: lockedPayment.id,
+              amount: Number(lockedPayment.amount || 0),
+              vehicleId: bRes?.rows?.[0]?.vehicle_id || null,
+              vehicleName: vName,
+            },
+            eventKey: `BOOKING_CONFIRMED:booking:${lockedPayment.booking_id}:${partnerId}`,
+          });
+        }
       } catch (err) {
         logger.warn('Failed to dispatch payment success/confirmed notifications', {
           paymentId: lockedPayment.id,
@@ -2112,20 +2136,37 @@ class PaymentService {
       const partnerId = booking.partnerId || booking.partner_id;
       if (partnerId) {
         const vName = booking.vehicle?.vehicleName || 'Vehicle';
-        await this.paymentRepository.query(
+        const partnerTitle = 'New Booking Received (Dev Bypass)';
+        const partnerBody = `Booking #${booking.bookingNumber || booking.id} for ${vName} confirmed via Dev Bypass. Amount: ₹${onlinePaymentAmount}`;
+        const partnerPayload = { bookingId: booking.id, amount: onlinePaymentAmount, vehicleName: vName };
+        const partnerEventKey = `DEV_BYPASS:booking:${booking.id}:${partnerId}`;
+        const pnRes = await this.paymentRepository.query(
           `INSERT INTO partner_notifications (
              partner_id, type, title, body, payload, event_key
            ) VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT (partner_id, event_key) DO NOTHING;`,
+           ON CONFLICT (partner_id, event_key) DO NOTHING
+           RETURNING id;`,
           [
             partnerId,
             'BOOKING_CREATED',
-            'New Booking Received (Dev Bypass)',
-            `Booking #${booking.bookingNumber || booking.id} for ${vName} confirmed via Dev Bypass. Amount: ₹${onlinePaymentAmount}`,
-            JSON.stringify({ bookingId: booking.id, amount: onlinePaymentAmount }),
-            `DEV_BYPASS:booking:${booking.id}:${Date.now()}`,
+            partnerTitle,
+            partnerBody,
+            JSON.stringify(partnerPayload),
+            partnerEventKey,
           ],
         );
+        if (pnRes?.rows?.[0]?.id) {
+          const partnerNotificationService = require('./partner-notification.service');
+          await partnerNotificationService.dispatchPushOnly({
+            partnerId,
+            notificationId: pnRes.rows[0].id,
+            type: 'BOOKING_CREATED',
+            title: partnerTitle,
+            body: partnerBody,
+            payload: partnerPayload,
+            eventKey: partnerEventKey,
+          });
+        }
       }
     } catch {
       // non-fatal

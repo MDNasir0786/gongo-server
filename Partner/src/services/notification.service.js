@@ -1,12 +1,22 @@
 'use strict';
 
 const NotificationRepository = require('../repositories/notification.repository');
+const firebaseNotificationProvider = require('./notification/firebase.provider');
+const logger = require('../config/logger');
 const { NotFoundError } = require('../errors');
 const { ERROR_CODES } = require('../constants/errors');
+const {
+  NOTIFICATION_CHANNELS,
+  NOTIFICATION_SOUNDS,
+} = require('../constants/notification');
 
 class NotificationService {
-  constructor(notificationRepo = new NotificationRepository()) {
+  constructor(
+    notificationRepo = new NotificationRepository(),
+    provider = firebaseNotificationProvider,
+  ) {
     this.notificationRepository = notificationRepo;
+    this.provider = provider;
   }
 
   /**
@@ -149,13 +159,125 @@ class NotificationService {
   }
 
   /**
-   * Helper to dispatch in-app notification.
+   * Resolves Android notification channel & sound based on notification type.
+   *
+   * @param {string} type
+   * @returns {{ channelId: string, sound: string }}
+   */
+  static resolvePushDeliveryConfig(type) {
+    const upperType = String(type || '').toUpperCase();
+    if (upperType.startsWith('SUPPORT')) {
+      return {
+        channelId: NOTIFICATION_CHANNELS.SUPPORT,
+        sound: NOTIFICATION_SOUNDS.NONE,
+      };
+    }
+
+    return {
+      channelId: NOTIFICATION_CHANNELS.DEFAULT,
+      sound: NOTIFICATION_SOUNDS.DEFAULT,
+    };
+  }
+
+  /**
+   * Dispatches an FCM push notification to all active devices of a partner
+   * for a persisted notification record. Never throws so business operations are preserved.
+   *
+   * @param {object} notification
+   * @param {object} [options={}]
+   * @returns {Promise<object>}
+   */
+  async sendPushForNotification(notification, options = {}) {
+    if (!notification || (!notification.partner_id && !notification.partnerId)) {
+      return { successCount: 0, failureCount: 0, skipped: true };
+    }
+
+    const partnerId = notification.partner_id || notification.partnerId;
+    const type = notification.type || 'GENERAL';
+    const title = notification.title || 'GONGO Partner Update';
+    const body = notification.body || '';
+    const payload = notification.payload || {};
+
+    try {
+      const tokens = await this.notificationRepository.findActiveDeviceTokensByPartnerId(partnerId);
+      if (!Array.isArray(tokens) || tokens.length === 0) {
+        logger.info('No active Partner FCM device tokens found; skipping push dispatch', {
+          partnerId,
+          notificationId: notification.id || null,
+          type,
+        });
+        return { successCount: 0, failureCount: 0, skipped: true };
+      }
+
+      const defaultDelivery = NotificationService.resolvePushDeliveryConfig(type);
+      const channelId = options.channelId || defaultDelivery.channelId;
+      const sound = options.sound !== undefined ? options.sound : defaultDelivery.sound;
+
+      const data = {
+        ...(typeof payload === 'object' && payload ? payload : {}),
+        notificationId: notification.id || '',
+        type,
+        eventKey: notification.event_key || notification.eventKey || '',
+      };
+
+      const pushResult = await this.provider.sendMulticast({
+        tokens,
+        title,
+        body,
+        data,
+        sound,
+        channelId,
+      });
+
+      if (Array.isArray(pushResult?.invalidTokens) && pushResult.invalidTokens.length > 0) {
+        try {
+          await this.notificationRepository.deactivateDeviceTokens(pushResult.invalidTokens);
+          logger.info('Deactivated invalid Partner FCM device tokens', {
+            partnerId,
+            deactivatedCount: pushResult.invalidTokens.length,
+          });
+        } catch (cleanupErr) {
+          logger.warn('Failed to deactivate invalid Partner FCM tokens', {
+            partnerId,
+            error: cleanupErr.message,
+          });
+        }
+      }
+
+      return pushResult;
+    } catch (err) {
+      logger.error('Unexpected error during Partner FCM push dispatch', {
+        partnerId,
+        notificationId: notification.id || null,
+        type,
+        error: err.message,
+      });
+      return { successCount: 0, failureCount: 0, error: err.message };
+    }
+  }
+
+  /**
+   * Helper to persist an in-app notification idempotently and dispatch FCM push when newly created.
    *
    * @param {object} params
+   * @param {import('pg').PoolClient} [client=null]
+   * @param {object} [options={}]
    * @returns {Promise<object|null>}
    */
-  async dispatchNotification(params, client = null) {
-    return this.notificationRepository.createNotification(params, client);
+  async dispatchNotification(params, client = null, options = {}) {
+    const created = await this.notificationRepository.createNotification(params, client);
+
+    // If ON CONFLICT DO NOTHING suppressed a duplicate eventKey, skip duplicate FCM push.
+    if (!created) {
+      return null;
+    }
+
+    // Defer push if inside an uncommitted transaction and caller requested deferred dispatch.
+    if (options.sendPush !== false && !client) {
+      await this.sendPushForNotification(created, options);
+    }
+
+    return created;
   }
 }
 

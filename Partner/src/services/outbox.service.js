@@ -3,6 +3,7 @@
 /* eslint-disable no-await-in-loop */
 const OutboxRepository = require('../repositories/outbox.repository');
 const NotificationRepository = require('../repositories/notification.repository');
+const notificationService = require('./notification.service');
 const { pool } = require('../db/pool');
 const logger = require('../config/logger');
 
@@ -62,6 +63,7 @@ class OutboxService {
     let failed = 0;
 
     let client;
+    const pendingPushNotifications = [];
     try {
       client = await this.pool.connect();
       await client.query('BEGIN');
@@ -89,7 +91,10 @@ class OutboxService {
         }
         try {
           // Dispatch event to appropriate handlers
-          await this.dispatchHandler(event, client);
+          const createdNotif = await this.dispatchHandler(event, client);
+          if (createdNotif && (createdNotif.partner_id || createdNotif.partnerId)) {
+            pendingPushNotifications.push(createdNotif);
+          }
           await this.outboxRepository.markCompleted(event.id, client);
           if (hasSavepoint) await client.query('RELEASE SAVEPOINT outbox_event');
           succeeded += 1;
@@ -106,6 +111,11 @@ class OutboxService {
       }
 
       await client.query('COMMIT');
+
+      for (let i = 0; i < pendingPushNotifications.length; i += 1) {
+        const pendingNotif = pendingPushNotifications[i];
+        await notificationService.sendPushForNotification(pendingNotif).catch(() => {});
+      }
     } catch (err) {
       if (client) {
         try {
@@ -140,7 +150,7 @@ class OutboxService {
       case 'PAYOUT_COMPLETED': {
         const partnerId = payload.partnerId || event.aggregate_id;
         const amount = Number(payload.amount || 0).toFixed(2);
-        await this.notificationRepository.createNotification({
+        return this.notificationRepository.createNotification({
           partnerId,
           type: 'PAYOUT_COMPLETED',
           title: 'Payout Disbursed',
@@ -148,14 +158,13 @@ class OutboxService {
           payload: { payoutId: payload.payoutId || event.aggregate_id, amount: payload.amount },
           eventKey: `PAYOUT_COMPLETED:${event.aggregate_id}`,
         }, client);
-        break;
       }
 
       case 'PAYOUT_FAILED': {
         const partnerId = payload.partnerId || event.aggregate_id;
         const amount = Number(payload.amount || 0).toFixed(2);
         const reason = payload.failureReason || 'Processing issue';
-        await this.notificationRepository.createNotification({
+        return this.notificationRepository.createNotification({
           partnerId,
           type: 'PAYOUT_FAILED',
           title: 'Payout Failed & Balance Restored',
@@ -167,13 +176,12 @@ class OutboxService {
           },
           eventKey: `PAYOUT_FAILED:${event.aggregate_id}`,
         }, client);
-        break;
       }
 
       case 'PAYOUT_REVERSED': {
         const partnerId = payload.partnerId || event.aggregate_id;
         const amount = Number(payload.amount || 0).toFixed(2);
-        await this.notificationRepository.createNotification({
+        return this.notificationRepository.createNotification({
           partnerId,
           type: 'PAYOUT_REVERSED',
           title: 'Payout Reversed & Refunded',
@@ -181,13 +189,12 @@ class OutboxService {
           payload: { payoutId: payload.payoutId || event.aggregate_id, amount: payload.amount },
           eventKey: `PAYOUT_REVERSED:${event.aggregate_id}`,
         }, client);
-        break;
       }
 
       case 'SETTLEMENT_RECEIVED': {
         const partnerId = payload.partnerId || event.aggregate_id;
         const amount = Number(payload.amount || 0).toFixed(2);
-        await this.notificationRepository.createNotification({
+        return this.notificationRepository.createNotification({
           partnerId,
           type: 'SETTLEMENT_RECEIVED',
           title: 'Settlement Payment Credited',
@@ -199,13 +206,12 @@ class OutboxService {
           },
           eventKey: `SETTLEMENT_RECEIVED:${payload.paymentId || event.aggregate_id}`,
         }, client);
-        break;
       }
 
       case 'EARNING_CREDITED': {
         const partnerId = payload.partnerId || event.aggregate_id;
         const netAmount = Number(payload.partnerNetAmount || payload.amount || 0).toFixed(2);
-        await this.notificationRepository.createNotification({
+        return this.notificationRepository.createNotification({
           partnerId,
           type: 'EARNING_CREDITED',
           title: 'Rental Earnings Credited',
@@ -217,13 +223,12 @@ class OutboxService {
           },
           eventKey: `EARNING_CREDITED:${payload.bookingId || event.aggregate_id}`,
         }, client);
-        break;
       }
 
       case 'DAMAGE_SETTLED': {
         const partnerId = payload.partnerId || event.aggregate_id;
         const amount = Number(payload.approvedAmount || payload.amount || 0).toFixed(2);
-        await this.notificationRepository.createNotification({
+        return this.notificationRepository.createNotification({
           partnerId,
           type: 'DAMAGE_SETTLED',
           title: 'Damage Claim Settled',
@@ -235,7 +240,6 @@ class OutboxService {
           },
           eventKey: `DAMAGE_SETTLED:${payload.damageId || event.aggregate_id}`,
         }, client);
-        break;
       }
 
       default: {
@@ -243,7 +247,7 @@ class OutboxService {
           eventType: event.event_type,
           aggregateId: event.aggregate_id,
         });
-        break;
+        return null;
       }
     }
   }

@@ -9,6 +9,9 @@ const {
   NOTIFICATION_CHANNELS,
 } = require('../../../constants/notification');
 
+const ANDROID_NOTIFICATION_ICON = 'notification_icon';
+const ANDROID_NOTIFICATION_COLOR = '#000000';
+
 const INVALID_TOKEN_ERROR_CODES = new Set([
   'messaging/invalid-registration-token',
   'messaging/registration-token-not-registered',
@@ -100,6 +103,16 @@ class FirebaseNotificationProvider extends NotificationProvider {
 
     const formattedData = FirebaseNotificationProvider.formatPayloadData(data);
 
+    const androidNotification = {
+      channelId: channelId || NOTIFICATION_CHANNELS.DEFAULT,
+      icon: ANDROID_NOTIFICATION_ICON,
+      color: ANDROID_NOTIFICATION_COLOR,
+    };
+
+    if (sound && sound !== 'none') {
+      androidNotification.sound = sound;
+    }
+
     const message = {
       tokens,
       notification: {
@@ -109,29 +122,16 @@ class FirebaseNotificationProvider extends NotificationProvider {
       data: formattedData,
       android: {
         priority: 'high',
+        notification: androidNotification,
       },
     };
 
     if (sound && sound !== 'none') {
-      message.android = {
-        priority: 'high',
-        notification: {
-          channelId: channelId || NOTIFICATION_CHANNELS.DEFAULT,
-          sound,
-        },
-      };
       message.apns = {
         payload: {
           aps: {
             sound: sound.endsWith('.wav') ? sound : `${sound}.wav`,
           },
-        },
-      };
-    } else {
-      message.android = {
-        priority: 'high',
-        notification: {
-          channelId: channelId || NOTIFICATION_CHANNELS.DEFAULT,
         },
       };
     }

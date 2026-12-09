@@ -5,6 +5,7 @@ const { ERROR_CODES } = require('../constants/errors');
 const { isValidUuid } = require('./index');
 
 const ALLOWED_PLATFORMS = Object.freeze(['android', 'ios', 'web']);
+const EXPO_PUSH_TOKEN_PATTERN = /^Expo(nent)?PushToken\[/i;
 
 class NotificationValidator {
   /**
@@ -103,6 +104,11 @@ class NotificationValidator {
 
       if (!body.token || typeof body.token !== 'string' || body.token.trim() === '') {
         errors.push({ field: 'token', message: 'token is required and cannot be empty' });
+      } else if (EXPO_PUSH_TOKEN_PATTERN.test(body.token.trim())) {
+        errors.push({
+          field: 'token',
+          message: 'Expo push tokens are not supported; please provide a native FCM or APNs device token',
+        });
       } else if (body.token.trim().length > 500) {
         errors.push({ field: 'token', message: 'token cannot exceed 500 characters' });
       }

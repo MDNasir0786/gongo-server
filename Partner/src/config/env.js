@@ -204,6 +204,16 @@ const env = cleanEnv(
       docs: '32-byte secret key for AES-256-GCM bank account encryption',
     }),
 
+    // Firebase Cloud Messaging (FCM) Secret File Config
+    FIREBASE_SERVICE_ACCOUNT_PATH: str({
+      default: '',
+      docs: 'Optional override path for Firebase service-account JSON file (defaults to /etc/secrets/firebase-service-account.json)',
+    }),
+    FIREBASE_PROJECT_ID: str({
+      default: '',
+      docs: 'Optional expected Firebase project ID for service-account validation',
+    }),
+
     // Development-Only Partner Authentication (Strictly non-production)
     PARTNER_DEV_AUTH_ENABLED: bool({
       default: false,

@@ -192,6 +192,8 @@ class NotificationRepository extends BaseRepository {
 
   /**
    * Register or update partner FCM device token.
+   * Deactivates any other partner account holding the same physical device token first
+   * so account switches on a shared device never leak notifications.
    *
    * @param {string} partnerId
    * @param {string} token
@@ -200,6 +202,18 @@ class NotificationRepository extends BaseRepository {
    * @returns {Promise<object>}
    */
   async upsertDeviceToken(partnerId, token, platform = 'android', client = null) {
+    const cleanToken = String(token || '').trim();
+    const deactivateOthersSql = `
+      UPDATE partner_device_tokens
+      SET is_active = false, updated_at = CURRENT_TIMESTAMP
+      WHERE token = $1 AND partner_id <> $2 AND is_active = true;
+    `;
+    if (client) {
+      await client.query(deactivateOthersSql, [cleanToken, partnerId]);
+    } else {
+      await this.query(deactivateOthersSql, [cleanToken, partnerId]);
+    }
+
     const sql = `
       INSERT INTO partner_device_tokens (
         partner_id, token, platform, is_active, updated_at
@@ -213,10 +227,58 @@ class NotificationRepository extends BaseRepository {
     `;
 
     const res = client
-      ? await client.query(sql, [partnerId, token, platform])
-      : await this.query(sql, [partnerId, token, platform]);
+      ? await client.query(sql, [partnerId, cleanToken, platform])
+      : await this.query(sql, [partnerId, cleanToken, platform]);
 
     return res.rows[0];
+  }
+
+  /**
+   * Fetch all active device push tokens registered for a single partner.
+   *
+   * @param {string} partnerId
+   * @param {import('pg').PoolClient} [client]
+   * @returns {Promise<string[]>}
+   */
+  async findActiveDeviceTokensByPartnerId(partnerId, client = null) {
+    const sql = `
+      SELECT token
+      FROM partner_device_tokens
+      WHERE partner_id = $1 AND is_active = true
+      ORDER BY updated_at DESC;
+    `;
+
+    const res = client
+      ? await client.query(sql, [partnerId])
+      : await this.query(sql, [partnerId]);
+
+    return res.rows.map((r) => r.token).filter(Boolean);
+  }
+
+  /**
+   * Deactivate invalid/unregistered FCM device tokens across partner_device_tokens.
+   *
+   * @param {string[]} tokens
+   * @param {import('pg').PoolClient} [client]
+   * @returns {Promise<number>}
+   */
+  async deactivateDeviceTokens(tokens, client = null) {
+    if (!Array.isArray(tokens) || tokens.length === 0) {
+      return 0;
+    }
+
+    const sql = `
+      UPDATE partner_device_tokens
+      SET is_active = false, updated_at = CURRENT_TIMESTAMP
+      WHERE token = ANY($1::text[]) AND is_active = true
+      RETURNING id;
+    `;
+
+    const res = client
+      ? await client.query(sql, [tokens])
+      : await this.query(sql, [tokens]);
+
+    return res.rowCount || 0;
   }
 
   /**
@@ -228,6 +290,7 @@ class NotificationRepository extends BaseRepository {
    * @returns {Promise<boolean>}
    */
   async removeDeviceToken(partnerId, token, client = null) {
+    const cleanToken = String(token || '').trim();
     const sql = `
       DELETE FROM partner_device_tokens
       WHERE partner_id = $1 AND token = $2
@@ -235,8 +298,8 @@ class NotificationRepository extends BaseRepository {
     `;
 
     const res = client
-      ? await client.query(sql, [partnerId, token])
-      : await this.query(sql, [partnerId, token]);
+      ? await client.query(sql, [partnerId, cleanToken])
+      : await this.query(sql, [partnerId, cleanToken]);
 
     return res.rows.length > 0;
   }
