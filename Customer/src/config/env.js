@@ -176,18 +176,22 @@ const env = cleanEnv(process.env, {
     docs: 'Presigned download URL expiration in seconds (default: 1h)',
   }),
 
-  // ── Firebase Admin SDK (Legacy / Optional) ────────────────────
+  // ── Firebase Admin SDK (FCM Secret File / Optional Project Check) ──
+  FIREBASE_SERVICE_ACCOUNT_PATH: str({
+    default: '/etc/secrets/firebase-service-account.json',
+    docs: 'Path to Firebase service account JSON secret file.',
+  }),
   FIREBASE_PROJECT_ID: str({
-    default: 'gongo-staging',
-    docs: 'Firebase project ID.',
+    default: '',
+    docs: 'Optional Firebase project ID; if configured, must match service-account project_id.',
   }),
   FIREBASE_CLIENT_EMAIL: str({
-    default: 'firebase-adminsdk@gongo-staging.iam.gserviceaccount.com',
-    docs: 'Firebase service account client email.',
+    default: '',
+    docs: 'Legacy optional Firebase service account client email.',
   }),
   FIREBASE_PRIVATE_KEY: str({
-    default: '-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC3\n-----END PRIVATE KEY-----\n',
-    docs: 'Firebase service account private key (with literal \\n for newlines).',
+    default: '',
+    docs: 'Legacy optional Firebase service account private key.',
   }),
 
   // ── MSG91 SMS Provider ────────────────────────────────────────
