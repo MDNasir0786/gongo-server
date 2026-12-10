@@ -1322,10 +1322,14 @@ class PaymentService {
         try {
           await withSavepoint(client, 'sp_booking_meta_fallback', async () => {
             bRes = await client.query(
-              `SELECT b.id, b.booking_reference, b.booking_number, b.partner_id,
+              `SELECT b.id, b.booking_reference, b.booking_number,
+                      COALESCE(b.partner_id, v.partner_id) AS partner_id,
                       b.subtotal, NULL::numeric AS rental_amount, b.total_amount, b.created_at,
-                      b.vehicle_id, NULL::text AS vehicle_name, NULL::uuid AS category_id
+                      b.vehicle_id,
+                      COALESCE(NULLIF(TRIM(CONCAT_WS(' ', v.brand, v.model)), ''), 'Vehicle') AS vehicle_name,
+                      NULL::uuid AS category_id
                FROM bookings b
+               LEFT JOIN vehicles v ON v.id = b.vehicle_id
                WHERE b.id = $1`,
               [lockedPayment.booking_id],
             );
@@ -1500,45 +1504,54 @@ class PaymentService {
         });
 
         const partnerId = bRes?.rows?.[0]?.partner_id;
+        const correlationId = providerOrderId || displayOrderRef || lockedPayment.id;
         if (partnerId) {
           const partnerNotificationService = require('./partner-notification.service');
           const vName = bRes?.rows?.[0]?.vehicle_name || 'your vehicle';
           logger.info('Dispatching BOOKING_CONFIRMED notification to Partner', {
+            correlationId,
             partnerId,
             bookingId: lockedPayment.booking_id,
             bookingReference: bookingRef,
             paymentId: lockedPayment.id,
           });
-          await partnerNotificationService.notifyPartner({
-            partnerId,
-            type: NOTIFICATION_TYPES.BOOKING_CONFIRMED,
-            title: 'New Booking Confirmed',
-            body: bookingRef
-              ? `Booking ${bookingRef} for ${vName} is confirmed! Payment ₹${lockedPayment.amount} received.`
-              : `A new booking for ${vName} is confirmed! Payment ₹${lockedPayment.amount} received.`,
-            payload: {
-              bookingId: lockedPayment.booking_id,
-              bookingReference: bookingRef,
-              orderReference: displayOrderRef,
-              paymentId: lockedPayment.id,
-              amount: Number(lockedPayment.amount || 0),
-              vehicleId: bRes?.rows?.[0]?.vehicle_id || null,
-              vehicleName: vName,
-            },
-            eventKey: `BOOKING_CONFIRMED:booking:${lockedPayment.booking_id}:${partnerId}`,
+          await withSavepoint(client, 'sp_partner_notif', async () => {
+            await partnerNotificationService.notifyPartner({
+              partnerId,
+              type: NOTIFICATION_TYPES.BOOKING_CONFIRMED,
+              title: 'New Booking Confirmed',
+              body: bookingRef
+                ? `Booking ${bookingRef} for ${vName} is confirmed! Payment ₹${lockedPayment.amount} received.`
+                : `A new booking for ${vName} is confirmed! Payment ₹${lockedPayment.amount} received.`,
+              payload: {
+                bookingId: lockedPayment.booking_id,
+                bookingReference: bookingRef,
+                orderReference: displayOrderRef,
+                paymentId: lockedPayment.id,
+                amount: Number(lockedPayment.amount || 0),
+                vehicleId: bRes?.rows?.[0]?.vehicle_id || null,
+                vehicleName: vName,
+              },
+              eventKey: `BOOKING_CONFIRMED:booking:${lockedPayment.booking_id}:${partnerId}`,
+              client,
+              correlationId,
+            });
           });
         } else {
-          logger.warn('Skipped Partner BOOKING_CONFIRMED notification: partnerId not found on booking', {
+          logger.error('Skipped Partner BOOKING_CONFIRMED notification: partnerId not found on booking', {
+            correlationId,
             bookingId: lockedPayment.booking_id,
             paymentId: lockedPayment.id,
           });
         }
       } catch (err) {
-        logger.warn('Failed to dispatch payment success/confirmed notifications', {
+        logger.error('Failed to dispatch payment success/confirmed notifications', {
+          correlationId: providerOrderId || displayOrderRef || lockedPayment.id,
           paymentId: lockedPayment.id,
           bookingId: lockedPayment.booking_id,
           bookingReference: bookingRef,
           orderReference: displayOrderRef,
+          code: err.code || null,
           error: err.message,
         });
       }

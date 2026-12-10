@@ -384,6 +384,23 @@ const env = cleanEnv(process.env, {
     docs: 'Accept dev-token-<phone> impersonation tokens. Set false on shared staging hosts; never honoured in production.',
   }),
 
+  // ── Designated Reviewer / Test User Fixed OTP ────────────────
+  DEV_USER_ENABLED: bool({
+    default: false,
+    devDefault: false,
+    docs: 'Explicitly enables fixed-OTP login for a single designated test/reviewer phone number (safe for Google Play review in production when scoped).',
+  }),
+  DEV_USER_PHONE: str({
+    default: '',
+    devDefault: '',
+    docs: 'Single 10-digit mobile number allowed for designated test-user fixed OTP login.',
+  }),
+  DEV_USER_OTP: str({
+    default: '',
+    devDefault: '',
+    docs: '6-digit fixed OTP for the designated test-user phone number. Never exposed in API responses.',
+  }),
+
   // ── Development Dummy Payment Guard ──────────────────────────
   DEV_DUMMY_PAYMENT_ENABLED: bool({
     default: false,
@@ -402,6 +419,17 @@ if (env.DB_POOL_MAX < 1) {
 }
 if (env.DB_POOL_MIN > env.DB_POOL_MAX) {
   throw new Error(`DB_POOL_MIN (${env.DB_POOL_MIN}) must be <= DB_POOL_MAX (${env.DB_POOL_MAX})`);
+}
+
+if (env.DEV_USER_ENABLED) {
+  const normalizedTestPhone = String(env.DEV_USER_PHONE || '').replace(/\D/g, '').slice(-10);
+  const cleanTestOtp = String(env.DEV_USER_OTP || '').trim();
+  if (!/^[6-9]\d{9}$/.test(normalizedTestPhone)) {
+    throw new Error('DEV_USER_PHONE must be a valid single 10-digit Indian mobile number when DEV_USER_ENABLED=true');
+  }
+  if (!/^\d{6}$/.test(cleanTestOtp)) {
+    throw new Error('DEV_USER_OTP must be a valid 6-digit numeric OTP when DEV_USER_ENABLED=true');
+  }
 }
 
 // ── Production fail-closed guards ──────────────────────────────

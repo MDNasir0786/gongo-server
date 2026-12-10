@@ -400,7 +400,11 @@ class BookingService {
               ON CONFLICT (partner_id, event_key) DO NOTHING
               RETURNING id;
             `;
-            const vName = created.vehicle?.vehicleName || vehicle.vehicle_name || 'Vehicle';
+            const vName =
+              created.vehicle?.vehicleName ||
+              [vehicle.brand, vehicle.model].filter(Boolean).join(' ').trim() ||
+              vehicle.vehicle_description ||
+              'Vehicle';
             const targetPartnerId = created.partnerId || vehicle.partner_id;
             const partnerTitle = 'New Booking Received';
             const partnerBody = `New booking #${created.bookingNumber || created.id} for ${vName} received. Amount: ₹${totalAmount}`;

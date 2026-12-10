@@ -137,10 +137,14 @@ class PartnerNotificationDispatcher {
     body,
     payload = {},
     eventKey = null,
+    client = null,
+    correlationId = null,
   }) {
     if (!partnerId) {
       return { created: null, pushResult: null };
     }
+
+    const dbExecutor = client && typeof client.query === 'function' ? client : this.pool;
 
     try {
       const insertSql = `
@@ -150,7 +154,7 @@ class PartnerNotificationDispatcher {
         ON CONFLICT (partner_id, event_key) DO NOTHING
         RETURNING *;
       `;
-      const res = await this.pool.query(insertSql, [
+      const res = await dbExecutor.query(insertSql, [
         partnerId,
         type,
         title,
@@ -162,6 +166,7 @@ class PartnerNotificationDispatcher {
       const created = res?.rows?.[0] || null;
       if (!created) {
         logger.info('Partner notification skipped as duplicate eventKey', {
+          correlationId: correlationId || null,
           partnerId,
           type,
           eventKey,
@@ -170,6 +175,7 @@ class PartnerNotificationDispatcher {
       }
 
       logger.info('Partner notification record persisted; triggering FCM dispatch', {
+        correlationId: correlationId || null,
         partnerId,
         notificationId: created.id,
         type,
@@ -188,13 +194,15 @@ class PartnerNotificationDispatcher {
 
       return { created, pushResult };
     } catch (err) {
-      logger.warn('Failed to persist/dispatch Partner notification (non-blocking)', {
+      logger.error('Failed to persist/dispatch Partner notification', {
+        correlationId: correlationId || null,
         partnerId,
         type,
         eventKey,
+        code: err.code || null,
         error: err.message,
       });
-      return { created: null, pushResult: null };
+      return { created: null, pushResult: null, error: err.message };
     }
   }
 }

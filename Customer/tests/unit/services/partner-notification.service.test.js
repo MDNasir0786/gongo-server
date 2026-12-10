@@ -1,5 +1,6 @@
 'use strict';
 
+const logger = require('../../../src/config/logger');
 const { PartnerNotificationDispatcher } = require('../../../src/services/partner-notification.service');
 const partnerNotificationService = require('../../../src/services/partner-notification.service');
 const notificationService = require('../../../src/services/notification.service');
@@ -189,10 +190,13 @@ describe('Customer -> Partner Notification Dispatcher Unit Tests', () => {
       expect(metaQuery).toBeDefined();
       expect(metaQuery).not.toContain('v.category_id');
       expect(metaQuery).not.toContain('v.vehicle_name');
+      expect(executedSql.some((s) => s.includes('SAVEPOINT sp_partner_notif'))).toBe(true);
       expect(partnerSpy).toHaveBeenCalledWith(expect.objectContaining({
         partnerId: 'partner-live-1',
         type: 'BOOKING_CONFIRMED',
         eventKey: 'BOOKING_CONFIRMED:booking:bk-live-1:partner-live-1',
+        client: mockClient,
+        correlationId: 'order_123',
         payload: expect.objectContaining({
           bookingReference: 'BK-KHJVJ4',
           vehicleName: 'Mahindra Thar',
@@ -274,6 +278,122 @@ describe('Customer -> Partner Notification Dispatcher Unit Tests', () => {
       expect(partnerSpy).not.toHaveBeenCalled();
     } finally {
       partnerSpy.mockRestore();
+    }
+  });
+
+  it('persists partner_notifications even when FCM fails and remains idempotent across payment retries', async () => {
+    const insertedEvents = new Set();
+    const persistedRows = [];
+    const mockPool = {
+      query: jest.fn(async (sql, params) => {
+        if (sql.includes('INSERT INTO partner_notifications')) {
+          const key = `${params[0]}::${params[5]}`;
+          if (insertedEvents.has(key)) {
+            return { rows: [] };
+          }
+          insertedEvents.add(key);
+          const row = {
+            id: `pn-${persistedRows.length + 1}`,
+            partner_id: params[0],
+            type: params[1],
+            title: params[2],
+            body: params[3],
+            payload: JSON.parse(params[4]),
+            event_key: params[5],
+          };
+          persistedRows.push(row);
+          return { rows: [row] };
+        }
+        if (sql.includes('FROM partner_device_tokens')) {
+          return { rows: [] }; // Zero FCM tokens / permission denied / offline FCM
+        }
+        return { rows: [] };
+      }),
+    };
+    const brokenProvider = {
+      sendMulticast: jest.fn().mockRejectedValue(new Error('Firebase disabled')),
+    };
+    const dispatcher = new PartnerNotificationDispatcher(mockPool, brokenProvider);
+
+    const first = await dispatcher.notifyPartner({
+      partnerId: 'partner-inapp-1',
+      type: 'BOOKING_CONFIRMED',
+      title: 'New Booking Confirmed',
+      body: 'Booking BK-INAPP-1 confirmed',
+      payload: { bookingId: 'bk-inapp-1', bookingReference: 'BK-INAPP-1' },
+      eventKey: 'BOOKING_CONFIRMED:booking:bk-inapp-1:partner-inapp-1',
+    });
+    const retry = await dispatcher.notifyPartner({
+      partnerId: 'partner-inapp-1',
+      type: 'BOOKING_CONFIRMED',
+      title: 'New Booking Confirmed',
+      body: 'Booking BK-INAPP-1 confirmed',
+      payload: { bookingId: 'bk-inapp-1', bookingReference: 'BK-INAPP-1' },
+      eventKey: 'BOOKING_CONFIRMED:booking:bk-inapp-1:partner-inapp-1',
+    });
+
+    expect(first.created).toEqual(expect.objectContaining({ id: 'pn-1', partner_id: 'partner-inapp-1' }));
+    expect(first.pushResult.skipped).toBe(true);
+    expect(retry.created).toBeNull();
+    expect(persistedRows).toHaveLength(1);
+  });
+
+  it('logs DB/schema errors visibly with correlationId and never notifies Partner on failed payment', async () => {
+    const errSpy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    const partnerSpy = jest.spyOn(partnerNotificationService, 'notifyPartner').mockResolvedValue({});
+    const custSpy = jest.spyOn(notificationService, 'sendNotification').mockResolvedValue({});
+
+    try {
+      const dbErr = new Error('column "bogus" of relation "partner_notifications" does not exist');
+      dbErr.code = '42703';
+      const failingClient = {
+        query: jest.fn().mockRejectedValue(dbErr),
+      };
+      const dispatcher = new PartnerNotificationDispatcher({ query: jest.fn() }, { sendMulticast: jest.fn() });
+      const res = await dispatcher.notifyPartner({
+        partnerId: 'partner-err-1',
+        type: 'BOOKING_CONFIRMED',
+        title: 'New Booking Confirmed',
+        body: 'Test',
+        eventKey: 'ev-err-1',
+        client: failingClient,
+        correlationId: 'corr-db-err-1',
+      });
+
+      expect(res.created).toBeNull();
+      expect(res.error).toContain('does not exist');
+      expect(errSpy).toHaveBeenCalledWith(
+        'Failed to persist/dispatch Partner notification',
+        expect.objectContaining({
+          correlationId: 'corr-db-err-1',
+          partnerId: 'partner-err-1',
+          code: '42703',
+        }),
+      );
+
+      const mockPaymentRepo = { updateStatus: jest.fn().mockResolvedValue({}) };
+      const svc = new PaymentService(mockPaymentRepo, {});
+      const mockClient = {
+        query: jest.fn(async (sql) => {
+          if (sql.includes('UPDATE bookings')) {
+            return { rows: [{ id: 'bk-fail-1', status: 'cancelled' }] };
+          }
+          return { rows: [] };
+        }),
+      };
+      await svc._applyPaymentFailure(mockClient, {
+        id: 'pay-fail-1',
+        booking_id: 'bk-fail-1',
+        customer_id: 'cust-1',
+        amount: '100',
+        payment_type: 'BOOKING_ADVANCE',
+      }, { failureReason: 'CARD_DECLINED' });
+
+      expect(partnerSpy).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+      partnerSpy.mockRestore();
+      custSpy.mockRestore();
     }
   });
 });

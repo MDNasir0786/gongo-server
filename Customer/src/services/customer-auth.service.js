@@ -49,6 +49,55 @@ class CustomerAuthService {
   }
 
   /**
+   * Resolves the designated reviewer/test-user fixed-OTP configuration.
+   * Fails closed unless DEV_USER_ENABLED is explicitly 'true' and both
+   * DEV_USER_PHONE (single 10-digit Indian mobile) and DEV_USER_OTP (6 digits)
+   * are validly configured.
+   *
+   * @returns {{ enabled: boolean, phone: string|null, otp: string|null }}
+   */
+  getDesignatedTestUserConfig() {
+    const rawEnabled = process.env.DEV_USER_ENABLED !== undefined
+      ? String(process.env.DEV_USER_ENABLED).trim().toLowerCase() === 'true'
+      : Boolean(env.DEV_USER_ENABLED);
+
+    if (!rawEnabled) {
+      return { enabled: false, phone: null, otp: null };
+    }
+
+    const rawPhone = process.env.DEV_USER_PHONE !== undefined
+      ? process.env.DEV_USER_PHONE
+      : env.DEV_USER_PHONE;
+    const rawOtp = process.env.DEV_USER_OTP !== undefined
+      ? process.env.DEV_USER_OTP
+      : env.DEV_USER_OTP;
+
+    const cleanPhone = String(rawPhone || '').replace(/\D/g, '').slice(-10);
+    const cleanOtp = String(rawOtp || '').trim();
+
+    if (!/^[6-9]\d{9}$/.test(cleanPhone) || !/^\d{6}$/.test(cleanOtp)) {
+      return { enabled: false, phone: null, otp: null };
+    }
+
+    return { enabled: true, phone: cleanPhone, otp: cleanOtp };
+  }
+
+  /**
+   * Returns true only when the normalized 10-digit phone matches the single
+   * configured designated test/reviewer phone and DEV_USER_ENABLED is active.
+   *
+   * @param {string} cleanPhone
+   * @returns {boolean}
+   */
+  isDesignatedTestUser(cleanPhone) {
+    const config = this.getDesignatedTestUserConfig();
+    if (!config.enabled || !cleanPhone) return false;
+    const a = Buffer.from(String(cleanPhone), 'utf8');
+    const b = Buffer.from(String(config.phone), 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  /**
    * Generates a cryptographically secure 6-digit numeric OTP.
    *
    * @returns {string} 6-digit OTP
@@ -152,16 +201,22 @@ class CustomerAuthService {
       }
     }
 
-    // 4. Generate secure 6-digit numeric OTP and salt
-    const otp = this.generateOtp();
+    const isTestUser = this.isDesignatedTestUser(cleanPhone);
+    const testUserConfig = isTestUser ? this.getDesignatedTestUserConfig() : null;
+
+    // 4. Generate secure 6-digit numeric OTP (or use configured fixed OTP for designated test user) and salt
+    const otp = isTestUser ? testUserConfig.otp : this.generateOtp();
     const salt = crypto.randomBytes(16).toString('hex');
     const otpHash = this.hashOtp(otp, salt);
 
-    // 5. Dispatch SMS via Renflair SMS Gateway
-    const dispatchResult = await this.renflairProvider.sendOtp({
-      phone: cleanPhone,
-      otp,
-    });
+    // 5. Dispatch SMS via Renflair SMS Gateway (skipped for designated test user)
+    let dispatchResult = null;
+    if (!isTestUser) {
+      dispatchResult = await this.renflairProvider.sendOtp({
+        phone: cleanPhone,
+        otp,
+      });
+    }
 
     // 6. Replace old OTP, reset attempts to 0, store hashed state with 5-minute TTL
     const payload = JSON.stringify({
@@ -169,6 +224,7 @@ class CustomerAuthService {
       salt,
       attempts: 0,
       phone: cleanPhone,
+      ...(isTestUser ? { isDesignatedTestUser: true } : {}),
       createdAt: new Date().toISOString(),
     });
 
@@ -177,19 +233,29 @@ class CustomerAuthService {
       this.redisClient.set(cooldownKey, '1', 'EX', 30),   // 30 seconds cooldown
     ]);
 
-    logger.info('Customer OTP sent via Renflair', {
-      phone: this.renflairProvider.maskPhone(cleanPhone),
-      expiresIn: 300,
-      resendAfter: 30,
-    });
+    if (isTestUser) {
+      logger.info('Designated test user OTP session initiated (SMS skipped)', {
+        auditEvent: 'DESIGNATED_TEST_USER_OTP_SENT',
+        phone: this.renflairProvider.maskPhone(cleanPhone),
+        ip: ipIdentifier,
+        expiresIn: 300,
+        resendAfter: 30,
+      });
+    } else {
+      logger.info('Customer OTP sent via Renflair', {
+        phone: this.renflairProvider.maskPhone(cleanPhone),
+        expiresIn: 300,
+        resendAfter: 30,
+      });
+    }
 
     const response = {
       expiresIn: 300,
       resendAfter: 30,
     };
 
-    // In isolated test environments only, expose devOtp for automated test assertions
-    if (process.env.NODE_ENV === 'test') {
+    // In isolated test environments only, expose devOtp for normal users (never for designated test user)
+    if (process.env.NODE_ENV === 'test' && !isTestUser) {
       response.devOtp = otp;
       response.simulated = Boolean(dispatchResult?.simulated);
     }
@@ -209,8 +275,35 @@ class CustomerAuthService {
   async verifyOtp({ phone, otp }) {
     const cleanPhone = this.normalizePhone(phone);
     const cleanOtp = String(otp || '').trim();
+    const isTestUser = this.isDesignatedTestUser(cleanPhone);
+
+    if (isTestUser) {
+      const verifyMax = (env.AUTH_RATE_LIMIT_PHONE_MAX || 5) * 3;
+      const verifyLimit = await this.redisService.checkRateLimit(
+        'customer_test_verify',
+        cleanPhone,
+        verifyMax,
+        env.AUTH_RATE_LIMIT_WINDOW_SECONDS || 3600,
+      );
+      if (!verifyLimit.allowed) {
+        logger.warn('Designated test user OTP verification rate limit exceeded', {
+          auditEvent: 'DESIGNATED_TEST_USER_RATE_LIMITED',
+          phone: this.renflairProvider.maskPhone(cleanPhone),
+        });
+        throw new TooManyRequestsError(
+          'Too many verification attempts. Please try again later.',
+          'AUTH_RATE_LIMITED',
+        );
+      }
+    }
 
     if (!/^\d{6}$/.test(cleanOtp)) {
+      if (isTestUser) {
+        logger.warn('Designated test user OTP verification failed (invalid format)', {
+          auditEvent: 'DESIGNATED_TEST_USER_OTP_FAILED',
+          phone: this.renflairProvider.maskPhone(cleanPhone),
+        });
+      }
       const err = new BadRequestError('Invalid OTP', 'INVALID_OTP');
       err.data = { attemptsRemaining: 2 };
       throw err;
@@ -264,6 +357,14 @@ class CustomerAuthService {
 
       if (!isValid) {
         const newAttempts = currentAttempts + 1;
+
+        if (isTestUser) {
+          logger.warn('Designated test user OTP verification failed', {
+            auditEvent: 'DESIGNATED_TEST_USER_OTP_FAILED',
+            phone: this.renflairProvider.maskPhone(cleanPhone),
+            attemptsRemaining: newAttempts >= 3 ? 0 : 3 - newAttempts,
+          });
+        }
 
         if (newAttempts >= 3) {
           // Third wrong OTP: invalidate/delete immediately
@@ -363,10 +464,18 @@ class CustomerAuthService {
         this.redisClient.set(`auth:refresh:${refreshToken}`, sessionPayload, 'EX', 60 * 24 * 3600),
       ]);
 
-      logger.info('Customer authenticated via Mobile OTP', {
-        userId: user.id,
-        phone: this.renflairProvider.maskPhone(cleanPhone),
-      });
+      if (isTestUser) {
+        logger.info('Designated test user authenticated via fixed OTP', {
+          auditEvent: 'DESIGNATED_TEST_USER_LOGIN_SUCCESS',
+          userId: user.id,
+          phone: this.renflairProvider.maskPhone(cleanPhone),
+        });
+      } else {
+        logger.info('Customer authenticated via Mobile OTP', {
+          userId: user.id,
+          phone: this.renflairProvider.maskPhone(cleanPhone),
+        });
+      }
 
       return {
         user: {
