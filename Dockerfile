@@ -7,18 +7,28 @@
 # Migrations are NOT run on start — see docs/DEPLOYMENT.md.
 # ==============================================================================
 
-FROM node:20-alpine AS dependencies
+FROM node:22-alpine AS dependencies
 WORKDIR /usr/src/app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+COPY Customer/package.json Customer/package-lock.json ./Customer/
+COPY Partner/package.json Partner/package-lock.json ./Partner/
+COPY Admin/package.json Admin/package-lock.json ./Admin/
+RUN npm ci --omit=dev --ignore-scripts \
+ && npm --prefix Customer install --omit=dev --ignore-scripts --no-audit --no-fund \
+ && npm --prefix Partner ci --omit=dev --ignore-scripts \
+ && npm --prefix Admin ci --omit=dev --ignore-scripts \
+ && npm cache clean --force
 
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 WORKDIR /usr/src/app
 
 ENV NODE_ENV=production \
     PORT=8080
 
 COPY --chown=node:node --from=dependencies /usr/src/app/node_modules ./node_modules
+COPY --chown=node:node --from=dependencies /usr/src/app/Customer/node_modules ./Customer/node_modules
+COPY --chown=node:node --from=dependencies /usr/src/app/Partner/node_modules ./Partner/node_modules
+COPY --chown=node:node --from=dependencies /usr/src/app/Admin/node_modules ./Admin/node_modules
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src/ ./src/
 COPY --chown=node:node Customer/package.json ./Customer/package.json
